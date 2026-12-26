@@ -672,12 +672,14 @@ def populate_deferred_expert_standins(
     seed: int,
     rot_in_max: int | None,
     dev: torch.device,
+    out_dev: torch.device | None = None,
 ) -> None:
     """Build deferred 3D expert stand-ins after backward frees ``x_app_all`` and dense ``H_out`` accumulators."""
     from fitq.budget.probe_math import PROBE_SPECS_20, _expert_weights
     from fitq.budget.sens_clean import _unit_seed
 
     pair_specs = [PROBE_SPECS_20[sp] for sp in specs]
+    target_dev = torch.device(out_dev) if out_dev is not None else None
     for ex_uid in uids:
         if ex_uid is None or ex_uid not in expert_units:
             continue
@@ -688,11 +690,12 @@ def populate_deferred_expert_standins(
         ex_seed = _unit_seed(ex_uid, seed)
         if dev.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
-        ex_qs = _expert_weights(
-            ex_W, pair_specs, seed=ex_seed, rot_out=True,
-            rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev,
-        )
+        kw = dict(seed=ex_seed, rot_out=True, rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev)
+        if target_dev is not None:
+            kw["out_dev"] = target_dev
+        ex_qs = _expert_weights(ex_W, pair_specs, **kw)
         entry = spec_w_by_pid.setdefault(ex_pid, {})
         for sp_k, q_t in zip(specs, ex_qs):
-            entry[sp_k] = q_t if q_t.dtype == ex_W.dtype else q_t.to(dtype=ex_W.dtype)
+            dst_dev = target_dev if target_dev is not None else q_t.device
+            entry[sp_k] = q_t if (q_t.dtype == ex_W.dtype and q_t.device == dst_dev) else q_t.to(device=dst_dev, dtype=ex_W.dtype)
         del ex_qs

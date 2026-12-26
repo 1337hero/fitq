@@ -83,6 +83,14 @@ class SharedExpertCorruptError(ValueError):
     """Raised when a shared expert blob has a corrupt/truncated header, bad CRC, or mismatched metadata."""
 
 
+class _PopulateSliceError(Exception):
+    """Internal wrapper preventing ``FileNotFoundError`` from ``populate_slice_fn`` from triggering stripe retries."""
+
+    def __init__(self, exc: FileNotFoundError) -> None:
+        super().__init__(str(exc))
+        self.exc = exc
+
+
 @dataclass(frozen=True)
 class SharedTensorSpec:
     """Tensor layout specification for one entry in a shared expert blob."""
@@ -718,6 +726,8 @@ class SharedExpertStore:
                     sh_idx=sh_idx, sh_num=sh_num, ranges=ranges, fcntl=fcntl,
                     atomic_write_json=atomic_write_json,
                 )
+            except _PopulateSliceError as wrapped:
+                raise wrapped.exc from wrapped.exc.__cause__
             except FileNotFoundError:
                 if _attempt + 1 >= 8:
                     raise
@@ -789,7 +799,10 @@ class SharedExpertStore:
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 priv = self._allocate_private_cpu(specs)
                 for k in range(int(sh_num)):
-                    populate_slice_fn(priv, k, int(sh_num))
+                    try:
+                        populate_slice_fn(priv, k, int(sh_num))
+                    except FileNotFoundError as exc:
+                        raise _PopulateSliceError(exc) from exc
                 return priv, False
             with stage.open("r+b") as backing:
                 stat = os.fstat(backing.fileno())
@@ -832,7 +845,10 @@ class SharedExpertStore:
                                     continue
                                 if done.is_file() or bp.is_file():
                                     continue
-                                populate_slice_fn(dst, k, sh_num)
+                                try:
+                                    populate_slice_fn(dst, k, sh_num)
+                                except FileNotFoundError as exc:
+                                    raise _PopulateSliceError(exc) from exc
                                 digest = checksum(k)
                                 if not self.is_shm:
                                     os.fsync(backing.fileno())

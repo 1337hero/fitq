@@ -43,6 +43,7 @@ from fitq.convert.moe_pipe import (
     resolve_moe_pipeline_plan,
 )
 from fitq.convert.runner import available_host_ram_bytes, count_reclaimable_cache_env
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 from fitq.format.records import SignVector
 
 DEFAULT_SHM_PIPE_RESERVE_BYTES = 4 << 30          # keep >= 4 GiB free on /dev/shm for window=3
@@ -60,18 +61,51 @@ _BY_CODE_STREAMS_LOCK = threading.Lock()
 _CUDA_LINALG_INIT: set[int] = set()
 
 
-def _ensure_cuda_linalg_initialized(dev: torch.device) -> None:
+_CUDA_HANDLE_ERR_TOKENS = (
+    "cusolverdncreate",
+    "cusolver_status_internal_error",
+    "cusolver_status_alloc_failed",
+    "cublas_status_alloc_failed",
+    "out of memory",
+)
+
+
+def _is_cuda_handle_alloc_error(exc: BaseException) -> bool:
+    """True for CUDA OOM or cuSOLVER/cuBLAS handle-creation failures (never ``LinAlgError``)."""
+    if isinstance(exc, torch.linalg.LinAlgError):
+        return False
+    for cls in (getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None)):
+        if isinstance(cls, type) and isinstance(exc, cls):
+            return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in _CUDA_HANDLE_ERR_TOKENS)
+    return False
+
+
+def _ensure_cuda_linalg_initialized(dev: torch.device) -> bool:
     """Warm up PyTorch's lazy cuSOLVER/linalg wrapper once on the main thread before multi-thread dispatch."""
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     if dev_idx in _CUDA_LINALG_INIT:
-        return
+        return True
     with _BY_CODE_STREAMS_LOCK:
         if dev_idx in _CUDA_LINALG_INIT:
-            return
-        eye = torch.eye(2, dtype=torch.float64, device=dev)
-        L, _ = torch.linalg.cholesky_ex(eye, check_errors=False)
-        _ = torch.linalg.solve_triangular(L, eye, upper=False)
-        _CUDA_LINALG_INIT.add(dev_idx)
+            return True
+        for attempt in range(2):
+            try:
+                eye = torch.eye(2, dtype=torch.float64, device=dev)
+                L, _ = torch.linalg.cholesky_ex(eye, check_errors=False)
+                _ = torch.linalg.solve_triangular(L, eye, upper=False)
+                _CUDA_LINALG_INIT.add(dev_idx)
+                return True
+            except BaseException as exc:
+                if not _is_cuda_handle_alloc_error(exc):
+                    raise
+                if attempt == 0:
+                    torch.cuda.empty_cache()
+                    continue
+                return False
+        return False
 
 
 def multistream_pack_enabled() -> bool:
@@ -942,10 +976,15 @@ def get_by_code_streams(dev: torch.device, n: int) -> list[torch.cuda.Stream]:
     """Return ``n`` persistent side CUDA streams on ``dev`` (reusing caching-allocator blocks)."""
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     with _BY_CODE_STREAMS_LOCK:
-        return [
-            _BY_CODE_STREAMS.setdefault((dev_idx, i), torch.cuda.Stream(dev))
-            for i in range(int(n))
-        ]
+        out: list[torch.cuda.Stream] = []
+        for i in range(int(n)):
+            key = (dev_idx, i)
+            st = _BY_CODE_STREAMS.get(key)
+            if st is None:
+                st = torch.cuda.Stream(dev)
+                _BY_CODE_STREAMS[key] = st
+            out.append(st)
+        return out
 
 
 def estimate_two_part_metrics(part: list) -> tuple[int, int]:
@@ -1102,7 +1141,20 @@ def run_multistream_wave(
     if len(wave) == 1:
         return run_task_fn(wave[0])
 
-    _ensure_cuda_linalg_initialized(dev)
+    try:
+        raw_free = int(_cap_mem_get_info(dev)[0])
+        if (
+            raw_free < MULTISTREAM_VRAM_RESERVE_BYTES
+            and int(torch.cuda.memory_reserved(dev)) > int(torch.cuda.memory_allocated(dev))
+        ):
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    if not _ensure_cuda_linalg_initialized(dev):
+        merged_seq: dict = {}
+        for task in wave:
+            merged_seq.update(run_task_fn(task))
+        return merged_seq
     main = torch.cuda.current_stream(dev)
     streams = get_by_code_streams(dev, len(wave))
     for st in streams:

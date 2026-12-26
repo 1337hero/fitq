@@ -298,6 +298,7 @@ def _rotated_standin_3d_multi(
     inplace: bool | str = False,
     destination: torch.Tensor | None = None,
     weights_only: bool = False,
+    out_dev: torch.device | None = None,
 ) -> list[tuple[torch.Tensor, float, float, list[float]]] | list[torch.Tensor]:
     """Fused multi-spec batched 3D MoE rotated stand-in: runs sign RNG, forward RHT, and norm ONCE.
 
@@ -306,8 +307,9 @@ def _rotated_standin_3d_multi(
     otherwise spill to CPU for lack of VRAM. The caller must be able to restore ``W3``.
     """
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
-    orig_dtype, out_dev = W3.dtype, W3.device
-    dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else out_dev
+    orig_dtype = W3.dtype
+    out_dev = W3.device if out_dev is None else torch.device(out_dev)
+    dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else W3.device
     # Validate env override up front before any allocations so invalid values fail loudly immediately.
     _parse_standin_expert_batch_env()
     use_rot_in, use_rot_out = (K >= 16 and K % 16 == 0), (bool(rot_out) and N >= 16 and N % 16 == 0)

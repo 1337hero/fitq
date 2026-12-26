@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 
 import torch
+from fitq.convert.runner import release_pinned_host_cache
 
 PIECE = 4 << 20       # bytes per pread / pwrite call
 READ_THREADS = 8      # concurrent preads of one reader (queue depth on the disk)
@@ -474,14 +475,7 @@ def _stream_pin_enabled() -> bool:
     return os.environ.get("FITQ_STREAM_PIN", "1").strip().lower() not in _TMPFS_DISABLED
 
 
-def release_pinned_cache() -> None:
-    """Release freed pinned host buffers from PyTorch CachingHostAllocator back to the OS."""
-    fn = getattr(torch._C, "_host_emptyCache", None)
-    if fn is not None:
-        try:
-            fn()
-        except Exception:
-            pass
+release_pinned_cache = release_pinned_host_cache
 
 
 def _drain_queue(q: queue.Queue) -> None:

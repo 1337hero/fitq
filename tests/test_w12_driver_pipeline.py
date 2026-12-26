@@ -833,3 +833,107 @@ def test_elastic_sched_partition_work_stealing_and_mock_worker_parity(tmp_path: 
     assert cap_el == cap_ref and len(cap_el) == 32
     assert rnd_el == rnd_ref and len(rnd_el) == 32
     assert ov_el > ov_ref  # Elastic partitioning genuinely overlaps capture L+1 with round L!
+
+
+def test_issue66_multistream_cache_fallback_and_hinv_cusolver_recovery(monkeypatch):
+    """Issue #66 guards: zero eager Stream leak on cache hit, sequential fallback on cuSOLVER error, and hinv_chol CPU retry."""
+    import fitq.convert.pipe_accel as pa
+    import fitq.convert.rounding as rnd
+
+    # (a) get_by_code_streams instantiates Stream ONLY on cache miss (no eager Stream creation on cache hit).
+    monkeypatch.setattr(pa, "_BY_CODE_STREAMS", {})
+    created_streams: list[object] = []
+
+    class _FakeStream:
+        def __init__(self, dev):
+            self.dev = dev
+            created_streams.append(self)
+
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    dev0 = torch.device("cuda", 0)
+    s_first = pa.get_by_code_streams(dev0, 3)
+    s_second = pa.get_by_code_streams(dev0, 3)
+    assert len(created_streams) == 3
+    assert s_second == s_first
+
+    # (b) run_multistream_wave flushes fragmented allocator when raw free VRAM < reserve, retries linalg init once,
+    # and falls back sequentially on persistent CUSOLVER_STATUS_INTERNAL_ERROR with exact merged output.
+    monkeypatch.setattr(pa, "_CUDA_LINALG_INIT", set())
+    empty_calls = {"n": 0}
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.__setitem__("n", empty_calls["n"] + 1))
+    monkeypatch.setattr(pa, "_cap_mem_get_info", lambda _d: (pa.MULTISTREAM_VRAM_RESERVE_BYTES // 2, 24 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 8 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 2 << 30)
+
+    def _boom_eye(*args, **kwargs):
+        raise RuntimeError("cusolverDnCreate failed: CUSOLVER_STATUS_INTERNAL_ERROR")
+
+    monkeypatch.setattr(torch, "eye", _boom_eye)
+    wave = [{"id": "a", "val": 11}, {"id": "b", "val": 29}]
+    seen_order: list[str] = []
+
+    def _run_task(t: dict) -> dict:
+        seen_order.append(t["id"])
+        return {t["id"]: t["val"]}
+
+    got_seq = pa.run_multistream_wave(wave, dev0, _run_task, lambda _t: [], lambda _r: [])
+    assert got_seq == {"a": 11, "b": 29}
+    assert seen_order == ["a", "b"]
+    # Once for low driver free VRAM before init + once inside _ensure_cuda_linalg_initialized retry.
+    assert empty_calls["n"] == 2
+    assert 0 not in pa._CUDA_LINALG_INIT
+
+    # (c) hinv_chol falls back to exact FP64 CPU on cusolverDnCreate error; planted control: LinAlgError -> HessianError.
+    H_cpu = torch.tensor([[4.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
+    ref_U = rnd.hinv_chol(H_cpu, "ref", mode="fp64")
+
+    class _FakeCudaTensor:
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+            self.device = torch.device("cuda", 0)
+            self.dtype = t.dtype
+            self.shape = t.shape
+
+        def numel(self):
+            return self._t.numel()
+
+        def dim(self):
+            return self._t.dim()
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self._t.clone()
+
+    fake_H = _FakeCudaTensor(H_cpu)
+    monkeypatch.setattr(rnd, "should_use_cpu_cholesky", lambda *a, **kw: False)
+    monkeypatch.setattr(rnd, "_move_cpu_u_to_dev", lambda u_cpu, _dev, _dt: u_cpu)
+
+    hinv_empty = {"n": 0}
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: hinv_empty.__setitem__("n", hinv_empty["n"] + 1))
+
+    real_impl = rnd._hinv_chol_impl
+
+    def _cusolver_fail_on_cuda(H_in, m, *, out_dtype=None):
+        if H_in.device.type == "cuda":
+            raise RuntimeError("cusolverDnCreate failed: CUSOLVER_STATUS_ALLOC_FAILED")
+        return real_impl(H_in, m, out_dtype=out_dtype)
+
+    monkeypatch.setattr(rnd, "_hinv_chol_impl", _cusolver_fail_on_cuda)
+    got_U = rnd.hinv_chol(fake_H, "test_cusolver", mode="fp64", _assume_finite=True)
+    assert hinv_empty["n"] == 1
+    assert torch.equal(got_U, ref_U)
+
+    # Planted control: LinAlgError (non-PD Hessian) MUST NOT trigger CPU fallback and MUST raise HessianError.
+    hinv_empty["n"] = 0
+
+    def _linalg_fail_on_cuda(H_in, m, *, out_dtype=None):
+        if H_in.device.type == "cuda":
+            raise torch.linalg.LinAlgError("matrix is not positive definite")
+        return real_impl(H_in, m, out_dtype=out_dtype)
+
+    monkeypatch.setattr(rnd, "_hinv_chol_impl", _linalg_fail_on_cuda)
+    with pytest.raises(rnd.HessianError, match="not positive definite"):
+        rnd.hinv_chol(fake_H, "test_nonpd", mode="fp64", _assume_finite=True)
+    assert hinv_empty["n"] == 0

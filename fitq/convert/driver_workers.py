@@ -57,7 +57,7 @@ from fitq.convert.layer import (
     round_experts,
     shared_down_hout_from_dense,
 )
-from fitq.convert.runner import available_host_ram_bytes, free_cuda_mem
+from fitq.convert.runner import available_host_ram_bytes, free_cuda_mem, release_pinned_host_cache
 from fitq.convert.runtime import capshard, prof
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
@@ -1509,12 +1509,7 @@ class WorkerCoordinator:
         dev_t = torch.device(self.dev)
         if dev_t.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
-            fn = getattr(torch._C, "_host_emptyCache", None)
-            if fn is not None:
-                try:
-                    fn()
-                except Exception:
-                    pass
+            release_pinned_host_cache()
         else:
             free_cuda_mem(dev_t, min_free_gib=16.0)
         _malloc_trim()

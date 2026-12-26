@@ -691,7 +691,10 @@ def _build_layer_standin_deltas(
     should_cache = False
     new_cache_entry: dict[tuple[str, int, str], torch.Tensor] = {}
     if cached_entry is None and standin_cache_cpu is not None and other_items and int(remaining_visits_after) > 0:
-        need_b = len(specs) * sum(int(p.data.numel()) * int(p.data.element_size()) for _, _, _, p, _ in other_items)
+        need_b = len(specs) * sum(
+            int(p.data.numel()) * int(p.data.element_size()) for u, _, _, p, _ in other_items
+            if not (defer_unshared_experts and u.is_expert and p.data.ndim == 3)
+        )
         should_cache = (
             max_cache_bytes is None
             or (_fisher_standin_cache_bytes(standin_cache_cpu) + need_b <= int(max_cache_bytes))
@@ -1646,6 +1649,7 @@ def run_fisher_sensitivity(
                                         populate_deferred_expert_standins(
                                             spec_w_by_pid, expert_units, params_by_uid, (gu_uid, dn_uid), specs,
                                             seed=seed, rot_in_max=rot_in_max, dev=dev,
+                                            out_dev=(torch.device("cpu") if buf_to_cpu else None),
                                         )
                                     gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
                                     dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
@@ -1712,7 +1716,7 @@ def run_fisher_sensitivity(
                         W_gu_clean = W_dn_clean = gu_wq = dn_wq = None
                         release_layer_mod(arch, lmod)
                         del lmod, ex_mod, x_app_all, spec_w_by_pid, params_by_uid, unit_by_uid, dense_mod_map, expert_units
-                        if huge_layer_vram and dev.type == "cuda" and torch.cuda.is_available():
+                        if defer_ex_std and dev.type == "cuda" and torch.cuda.is_available():
                             torch.cuda.empty_cache()
                 chunk_ple_stack.close()
                 del G_cur

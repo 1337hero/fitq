@@ -45,6 +45,11 @@ def _oom_error_types() -> tuple[type[BaseException], ...]:
 
 _OOM_ERRORS = _oom_error_types()
 _CPU_FALLBACK_MIN_BYTES = 256 << 20   # only check GPU headroom for >= 256 MiB FP64 Hessians
+_CUSOLVER_ALLOC_ERR_TOKENS = (
+    "cusolverdncreate",
+    "cusolver_status_alloc_failed",
+    "cusolver_status_internal_error",
+)
 
 
 def is_oom_error(exc: BaseException) -> bool:
@@ -52,6 +57,16 @@ def is_oom_error(exc: BaseException) -> bool:
     if _OOM_ERRORS and isinstance(exc, _OOM_ERRORS):
         return True
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _is_cusolver_alloc_error(exc: BaseException) -> bool:
+    """True if ``exc`` is a cuSOLVER handle/workspace allocation failure (never ``LinAlgError``)."""
+    if isinstance(exc, torch.linalg.LinAlgError):
+        return False
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in _CUSOLVER_ALLOC_ERR_TOKENS)
+    return False
 
 
 HINV_MODES = ("auto", "fp64", "stock")
@@ -232,9 +247,10 @@ def hinv_chol(
             try:
                 U = _hinv_chol_impl(H, m, out_dtype=out_dtype)
             except BaseException as e:
-                if orig_dev.type == "cuda" and is_oom_error(e):
+                if orig_dev.type == "cuda" and (is_oom_error(e) or _is_cusolver_alloc_error(e)):
+                    kind = "cuSOLVER handle/alloc error" if _is_cusolver_alloc_error(e) else "OOM"
                     print(
-                        f"  [hinv_chol] {what}: GPU FP64 Cholesky OOM on {tuple(H.shape)}; "
+                        f"  [hinv_chol] {what}: GPU FP64 Cholesky {kind} on {tuple(H.shape)}; "
                         f"retrying exact FP64 CPU Cholesky",
                         flush=True,
                     )
@@ -406,7 +422,7 @@ def hinv_chol_batch(
             else:
                 U_sub, bad_info, nf_kind = _hinv_chol_batch_try(sub, m, out_dtype)
         except BaseException as e:
-            if is_oom_error(e):
+            if is_oom_error(e) or _is_cusolver_alloc_error(e):
                 oom = True
             else:
                 raise
@@ -570,7 +586,7 @@ def precompute_ldlq_batch(
         try:
             chunk_res = _precompute_ldlq_chunk_try(sub_h, damp, d, sub_w, _share_batch=_share_batch and chunk_b >= B)
         except BaseException as e:
-            if is_oom_error(e):
+            if is_oom_error(e) or _is_cusolver_alloc_error(e):
                 oom = True
             else:
                 raise

@@ -135,3 +135,70 @@ def test_disk_act_spill_and_hout_carry_evict_page_cache(tmp_path: Path) -> None:
     assert "r2_layer000.pt" in names
     assert names.count("r2_layer000.pt") == 2  # once on write, once on read
     assert "r4_layer000.pt" in names
+
+
+def test_deferred_expert_standin_cpu_out_dev_and_need_b_excludes_deferred() -> None:
+    """Deferred stand-ins respect out_dev=cpu (CPU-orig + GPU-staged experts) and exclude deferred experts from need_b."""
+    torch.manual_seed(19)
+    layer = _TinyMoELayer()
+    units = [
+        AllocUnit(
+            uid="L0.proj", layer=0, role="attn", keys=("model.layers.0.proj.weight",),
+            numel=32 * 32, out_rows=32, importance=1.0, is_expert=False,
+        ),
+        AllocUnit(
+            uid="L0.experts.gate_up", layer=0, role="mlp",
+            keys=("model.layers.0.experts.gate_up_proj",), numel=4 * 32 * 32,
+            out_rows=4 * 32, importance=1.0, is_expert=True, expert_kind="gate_up",
+        ),
+        AllocUnit(
+            uid="L0.experts.down", layer=0, role="mlp",
+            keys=("model.layers.0.experts.down_proj",), numel=4 * 32 * 16,
+            out_rows=4 * 32, importance=1.0, is_expert=True, expert_kind="down",
+        ),
+    ]
+    dev = torch.device("cpu")
+    specs = ["fq3_eq"]
+
+    # 1. need_b excludes deferred 3D experts so dense standin_cache_cpu stays enabled under tight max_cache_bytes.
+    # Dense proj is 32*32*4 = 4,096 B; 3D experts add 24,576 B (total 28,672 B). Budget 8,192 B fits dense only.
+    cache_defer: dict = {}
+    defer_w, defer_p, defer_u = _build_layer_standin_deltas(
+        layer, 0, "model.layers.0.", units, None, specs,
+        dev=dev, base_seed=7, rot_in_max=16,
+        standin_cache_cpu=cache_defer, remaining_visits_after=1, max_cache_bytes=8192,
+        defer_unshared_experts=True,
+    )
+    assert 0 in cache_defer, "dense standin_cache_cpu should NOT be disabled by deferred 3D experts"
+    assert set(cache_defer[0].keys()) == {("L0.proj", 0, "fq3_eq")}
+
+    # Control: without deferral, total need_b (28,672 B) exceeds 8,192 B so layer 0 is not cached.
+    cache_eager: dict = {}
+    _build_layer_standin_deltas(
+        layer, 0, "model.layers.0.", units, None, specs,
+        dev=dev, base_seed=7, rot_in_max=16,
+        standin_cache_cpu=cache_eager, remaining_visits_after=1, max_cache_bytes=8192,
+        defer_unshared_experts=False,
+    )
+    assert 0 not in cache_eager
+
+    # 2. populate_deferred_expert_standins passes out_dev=cpu (CPU-orig + GPU-staged clean experts) and keeps outputs on CPU.
+    _, ex_units = _map_linear_modules_to_units(layer, defer_p, defer_u)
+    seen_out_devs: list[torch.device | None] = []
+    import fitq.budget.probe_math as pm
+
+    orig_ex_weights = pm._expert_weights
+
+    def _spy_ex_weights(W, pair_specs, **kw):
+        seen_out_devs.append(kw.get("out_dev"))
+        return orig_ex_weights(W, pair_specs, **kw)
+
+    with mock.patch("fitq.budget.probe_math._expert_weights", side_effect=_spy_ex_weights):
+        populate_deferred_expert_standins(
+            defer_w, ex_units, defer_p, ("L0.experts.gate_up", "L0.experts.down"), specs,
+            seed=7, rot_in_max=16, dev=dev, out_dev=torch.device("cpu"),
+        )
+    assert seen_out_devs == [torch.device("cpu"), torch.device("cpu")]
+    for uid in ("L0.experts.gate_up", "L0.experts.down"):
+        pid = ex_units[uid][1]
+        assert defer_w[pid]["fq3_eq"].device.type == "cpu"

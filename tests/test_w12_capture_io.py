@@ -547,13 +547,23 @@ def test_streamio_reclaim_pinned_host_cache_and_stream_pin_toggle(tmp_path: Path
     assert torch.equal(torch.cat(chunks, dim=0), data)
     assert rr.free.empty() and rr.ready.empty()
 
-    # 3. release_pinned_cache() and free_cuda_mem() invoke torch._C._host_emptyCache even when VRAM headroom is ample.
+    # 3. Single-sourced release_pinned_host_cache() is guarded on torch.cuda.is_initialized() and called by free_cuda_mem().
+    assert sio.release_pinned_cache is runner.release_pinned_host_cache
     calls = {"n": 0}
     monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: calls.__setitem__("n", calls["n"] + 1), raising=False)
+
+    # Planted guard: when CUDA is NOT initialized, _host_emptyCache MUST NOT be called (avoids lazy CUDA init).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    runner.release_pinned_host_cache()
     sio.release_pinned_cache()
+    assert calls["n"] == 0
+
+    # When CUDA is available and initialized, both release_pinned_host_cache() and free_cuda_mem() invoke it.
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    runner.release_pinned_host_cache()
     assert calls["n"] == 1
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(runner, "free_vram_bytes", lambda _d: 64 << 30)
     runner.free_cuda_mem(torch.device("cuda:0"), min_free_gib=16.0, collect_gc=False)
     assert calls["n"] == 2

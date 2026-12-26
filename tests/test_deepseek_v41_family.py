@@ -475,3 +475,34 @@ def test_deepseek_v41_ple_cache_budget_env_and_chunked_fetch(monkeypatch):
     assert big_out.shape == (300_000, 16) and big_out.dtype == torch.bfloat16
     assert [n for _, n in fetch_calls] == [262_144, 37_856]
     assert torch.equal(big_out[262_144], torch.from_numpy(table[big_u[262_144]]).to(torch.bfloat16))
+
+    # 5. max_bytes=0 and PLE_CACHE_BYTES=0 disable caching (do NOT fall back to unbounded cache)
+    monkeypatch.delenv("PLE_CACHE_BYTES", raising=False)
+    with arch.ple_cache([1], ids, max_bytes=0):
+        assert 1 not in arch._engram_row_cache
+        assert torch.equal(arch._gather_engram_rows(1, h_ids).to(torch.bfloat16), ref)
+    monkeypatch.setenv("PLE_CACHE_BYTES", "0")
+    with arch.ple_cache([1, 14], ids):
+        assert 1 not in arch._engram_row_cache and 14 not in arch._engram_row_cache
+
+    # 6. fetch_miss deduplicates and sorts unsorted duplicate miss indices (keeps MADV_WILLNEED active)
+    seen_miss_arrays = []
+
+    def _spy_fetch_np(layer_id, uniq):
+        seen_miss_arrays.append(np.asarray(uniq, dtype=np.int64).copy())
+        return table[uniq]
+
+    arch._fetch_engram_rows_np = _spy_fetch_np
+    monkeypatch.delenv("PLE_CACHE_BYTES", raising=False)
+    with arch.ple_cache([1], ids, max_bytes=320):
+        seen_miss_arrays.clear()
+        cached_keys = set(arch._engram_row_cache[1].keys.tolist())
+        miss_ids = [i for i in (500, 42, 777, 42, 500, 123, 777, 42) if i not in cached_keys]
+        assert len(miss_ids) >= 4
+        q_arr = np.array([[miss_ids]], dtype=np.int64)
+        got = arch._gather_engram_rows(1, q_arr)
+        exp = torch.from_numpy(table[q_arr].reshape(1, 1, -1)).to(torch.bfloat16)
+        assert torch.equal(got, exp)
+        assert len(seen_miss_arrays) == 1
+        u_seen = seen_miss_arrays[0]
+        assert u_seen.tolist() == sorted(set(miss_ids))

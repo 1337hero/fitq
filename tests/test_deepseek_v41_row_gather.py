@@ -28,7 +28,7 @@ def _ref_sparse_attn(q: torch.Tensor, kv: torch.Tensor, sink: torch.Tensor, idx:
     return torch.bmm(probs.reshape(nb, n_heads, k_sel), kv_3d).view(bsz, seqlen, n_heads, head_dim)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
 def test_row_gather_fn_deterministic_parity_and_planted_fault(dtype: torch.dtype) -> None:
     prev_det = torch.are_deterministic_algorithms_enabled()
     prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -48,7 +48,16 @@ def test_row_gather_fn_deterministic_parity_and_planted_fault(dtype: torch.dtype
 
         (g_row,) = torch.autograd.grad(out_row, (kv_row,), grad_outputs=grad_out)
         (g_ref,) = torch.autograd.grad(out_ref, (kv_ref,), grad_outputs=grad_out)
-        if dtype == torch.float32:
+        assert g_row.dtype == dtype
+        if dtype == torch.float64:
+            assert torch.allclose(g_row, g_ref, atol=1e-12, rtol=1e-12)
+            # FP64 precision proof: would lose 1e-12 cancellation accuracy if downcast to FP32.
+            kv_hp = torch.zeros((1, 2, 4), dtype=torch.float64, requires_grad=True)
+            idx_hp = torch.tensor([[0, 0]], dtype=torch.int64)
+            go_hp = torch.tensor([[[1.0 + 1e-12] * 4, [-1.0] * 4]], dtype=torch.float64)
+            (g_hp,) = torch.autograd.grad(_RowGatherFn.apply(kv_hp, idx_hp), (kv_hp,), grad_outputs=go_hp)
+            assert torch.allclose(g_hp[0, 0], torch.full((4,), 1e-12, dtype=torch.float64), atol=1e-15, rtol=1e-3)
+        elif dtype == torch.float32:
             assert torch.allclose(g_row, g_ref, atol=1e-6, rtol=1e-6)
         else:
             # BF16 reference accumulates in BF16 while _RowGatherFn accumulates in FP32 before casting.

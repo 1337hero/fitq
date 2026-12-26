@@ -426,6 +426,17 @@ def same_device(a: torch.device, b: torch.device) -> bool:
     return a.index == b.index
 
 
+def release_pinned_host_cache() -> None:
+    """Release freed pinned host buffers from PyTorch CachingHostAllocator back to the OS."""
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        fn = getattr(getattr(torch, "_C", None), "_host_emptyCache", None)
+        if fn is not None:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
 def free_cuda_mem(
     dev: torch.device | None = None,
     *,
@@ -436,13 +447,8 @@ def free_cuda_mem(
     (optionally only when free VRAM falls below ``min_free_gib``)."""
     if collect_gc:
         gc.collect()
-    if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
-        fn = getattr(torch._C, "_host_emptyCache", None)
-        if fn is not None:
-            try:
-                fn()
-            except Exception:
-                pass
+    if dev is None or dev.type == "cuda":
+        release_pinned_host_cache()
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return

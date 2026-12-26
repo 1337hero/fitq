@@ -109,7 +109,7 @@ class _RowGatherFn(torch.autograd.Function):
             return grad_out.new_zeros((bsz, kv_len, head_dim)), None
         (gidx,) = ctx.saved_tensors
         g_flat = grad_out.reshape(-1, head_dim)
-        if g_flat.is_floating_point() and g_flat.dtype != torch.float32:
+        if g_flat.dtype in (torch.float16, torch.bfloat16):
             out = torch.zeros((bsz * kv_len, head_dim), dtype=torch.float32, device=grad_out.device)
             out.index_add_(0, gidx, g_flat.float())
             return out.to(grad_out.dtype).view(bsz, kv_len, head_dim), None
@@ -898,8 +898,11 @@ class DeepSeekV41Arch(FamilyAdapter):
         bsz, seqlen, n_cols = hash_ids.shape
         cached = self._engram_row_cache.get(layer_id)
         if cached is not None:
-            fetch_miss = None if cached.exact else (lambda miss: self._fetch_engram_rows(layer_id, miss))
-            vals = cached.lookup(hash_ids, fetch_miss=fetch_miss)
+            def _fetch_miss(m_idx: np.ndarray) -> torch.Tensor:
+                u, inv = np.unique(m_idx, return_inverse=True)
+                return self._fetch_engram_rows(layer_id, u).index_select(0, torch.from_numpy(np.asarray(inv, dtype=np.int64)))
+
+            vals = cached.lookup(hash_ids, fetch_miss=None if cached.exact else _fetch_miss)
             return vals.reshape(bsz, seqlen, n_cols * self.engram_layout.head_dim)
         uniq, inv = np.unique(hash_ids.reshape(-1), return_inverse=True)
         vals = self._fetch_engram_rows_np(layer_id, uniq)[inv]
@@ -918,9 +921,12 @@ class DeepSeekV41Arch(FamilyAdapter):
             raw_env = os.environ.get("PLE_CACHE_BYTES", "").strip()
             if raw_env:
                 max_bytes = int(raw_env)
+        if max_bytes is not None and int(max_bytes) <= 0:
+            yield
+            return
         per_layer_budget = (
             max(1, int(max_bytes) // len(engram_layers))
-            if (max_bytes is not None and int(max_bytes) > 0)
+            if max_bytes is not None
             else None
         )
         row_bytes = int(self.engram_layout.head_dim) * int(torch.empty((), dtype=self.dtype).element_size())

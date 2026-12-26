@@ -1030,3 +1030,24 @@ def test_dense_only_worker_reclaims_workspaces_and_vram_before_experts(tmp_path:
     assert "save:dense" in events
 
 
+def test_shared_expert_striped_populate_fnf_raises_immediately(tmp_path: Path):
+    """FileNotFoundError inside populate_slice_fn raises immediately without 8x eviction retries."""
+    if os.name != "posix":
+        pytest.skip("striped shared store requires POSIX flock")
+    from fitq.convert.shared_experts import SharedExpertStore, SharedTensorSpec
+
+    store = SharedExpertStore(tmp_path / "shx", sig="fnf_test", is_shm=False, is_lead=True)
+    specs = [SharedTensorSpec("ex.gate_up_proj", (4, 8, 8), torch.bfloat16)]
+    calls = {"n": 0}
+
+    def _boom(_dst, _s_i, _s_n):
+        calls["n"] += 1
+        raise FileNotFoundError("missing source safetensors shard")
+
+    with pytest.raises(FileNotFoundError, match="missing source safetensors shard"):
+        store.get_or_create_striped(
+            0, specs, _boom, sh_idx=0, sh_num=2, ranges={"ex.gate_up_proj": [(0, 2), (2, 4)]},
+        )
+    assert calls["n"] == 1, f"expected immediate failure without retries, got {calls['n']} calls"
+
+
