@@ -2,6 +2,41 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.2] — 2026-12-27
+
+> **Binary format unchanged:** Every checkpoint created by `2.0.2` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
+
+### Stability, Memory & Multi-GPU Reliability
+- **cuSOLVER handle-allocation & multi-stream VRAM resilience (Issue `#66`, thanks [`@adrienbrault`](https://github.com/adrienbrault), `fitq/convert/pipe_accel.py`, `fitq/convert/rounding.py`):**
+  - Fixed eager `torch.cuda.Stream(dev)` allocation on cache hits inside `get_by_code_streams()`.
+  - Added raw driver free-VRAM flush before multi-stream wave dispatch, single-retry `empty_cache()` recovery in `_ensure_cuda_linalg_initialized()`, and 0-bit identical sequential fallback on persistent `cusolverDnCreate` / `CUSOLVER_STATUS_INTERNAL_ERROR` / `CUSOLVER_STATUS_ALLOC_FAILED` / `CUBLAS_STATUS_ALLOC_FAILED` errors.
+  - Extended `hinv_chol()` and batched Cholesky recovery to catch CUDA cuSOLVER handle/allocation failures (`empty_cache()` + exact FP64 CPU retry) while continuing to raise `HessianError` loudly on `LinAlgError` non-PD Hessians.
+- **Pinned host-memory reclamation & `FITQ_STREAM_PIN=0` opt-out (PR `#80`, thanks [`@adrienbrault`](https://github.com/adrienbrault), `fitq/convert/runner.py`, `streamio.py`, `driver_workers.py`):**
+  - Single-sourced `release_pinned_host_cache()` in `fitq/convert/runner.py` (guarded on `torch.cuda.is_available() and torch.cuda.is_initialized()` so CPU-only and uninitialized CUDA processes never trigger lazy CUDA initialization) and drained staging queues on `RowReader`/`RowWriter`/`calls_on` teardown to reclaim PyTorch `CachingHostAllocator` pinned Shmem.
+  - Added `FITQ_STREAM_PIN=0` opt-out for constrained host-Shmem environments.
+- **Shared-expert eviction TOCTOU race fix & 4-blob disk retention (PR `#70`, thanks [`@adrienbrault`](https://github.com/adrienbrault), `fitq/convert/shared_experts.py`):**
+  - Eliminated the `open_readonly` eviction race window under concurrent multi-GPU striping and increased disk-backed retention to `4` blobs while ensuring user `FileNotFoundError` exceptions from `populate_slice_fn` propagate immediately without retries.
+- **Reader failure queue-hang fix (PR `#78`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00), `fitq/convert/runtime/stripes.py`):**
+  - Prevented `checked_digest` from hanging when the reader thread fails while the output queue is full.
+- **`pipe_accel` import fix (PR `#67`, thanks [`@adrienbrault`](https://github.com/adrienbrault), `fitq/convert/pipe_accel.py`):**
+  - Fixed `role_of` import path from `fitq.convert.layer`.
+- **CLI dry-run without full Hub download (PR `#74`, thanks [`@linson007`](https://github.com/linson007), `fitq/quantize.py`, `docs/CONVERTING.md`):**
+  - Avoids downloading full Hugging Face weight shards during `fitq convert --dry-run`.
+- **Apple Silicon Metal ARC & macOS SDK fix (PR `#76`, thanks [`@linson007`](https://github.com/linson007), `fitq/convert/enc/metal/`):**
+  - Matched Objective-C++ ARC buffer ownership in `fitq2_viterbi_mps.mm` and selected the active macOS SDK automatically.
+
+### Sensitivity, DeepSeek-V4.1 & Budget Solver Performance (0-Bit Exact)
+- **80 GB ECC GPU sizing & GPU-resident `G_cur` host-RAM fix (PR `#68`, thanks [`@adrienbrault`](https://github.com/adrienbrault), `fitq/budget/sens_chunk.py`):**
+  - Recognized `79.3 GiB` ECC 80 GB GPUs accurately and skipped the host-RAM `G_cur` cap when `G_cur` is GPU-resident.
+- **Engram `ple_cache` budget & chunked fetches (PR `#69`, thanks [`@adrienbrault`](https://github.com/adrienbrault), `fitq/convert/families/deepseek_v41.py`):**
+  - Honored explicit `max_bytes` / `PLE_CACHE_BYTES` (disabling cache cleanly when `<= 0`), chunked large Engram FP32 fetches to cap transient RAM spikes, and sorted/deduplicated `fetch_miss` row indices so `MADV_WILLNEED` stays effective.
+- **Row-wise deterministic sparse-attention gather backward (PR `#72`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser), `fitq/convert/families/deepseek_v41.py`):**
+  - Added `_RowGatherFn` avoiding head-dim-expanded deterministic `gather_backward`, preserving native FP32/FP64 accumulation (only upcasting FP16/BF16 to FP32).
+- **Deferred unshared 3D expert stand-ins & spill/carry page-cache eviction (PR `#73`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser), `fitq/budget/fisher_sens.py`, `sens_fast.py`, `probe_math.py`, `fisher_hout.py`, `sens_chunk.py`):**
+  - Deferred unshared 3D expert stand-in construction past layer backward and evicted carry/spill pages via `POSIX_FADV_DONTNEED`, keeping deferred stand-in outputs on CPU when clean experts were originally CPU-offloaded and staged onto GPU, excluding deferred experts from dense `standin_cache_cpu` sizing, and gating per-layer `empty_cache()` strictly on deferred runs.
+- **Faster budget DP solver (PR `#75`, thanks [`@linson007`](https://github.com/linson007), `fitq/budget/solver.py`):**
+  - Reused DP buffers and skipped unreachable budget ranges for identical allocations with lower overhead.
+
 ## [2.0.1] — 2026-12-26
 
 > **Binary format unchanged:** Every checkpoint created by `2.0.1` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
