@@ -449,10 +449,22 @@ class ChunkAheadPrefetcher:
 
     def __init__(self, dev, *, enabled: bool = True):
         self.dev = torch.device(dev)
-        self.enabled = bool(
-            enabled
-            and os.environ.get("FITQ_CHUNK_PREFETCH", "1").strip().lower() not in ("0", "off", "false")
-        )
+        raw_env = os.environ.get("FITQ_CHUNK_PREFETCH", "").strip().lower()
+        if raw_env in ("0", "off", "false", "no"):
+            env_allow = False
+        elif raw_env in ("1", "on", "true", "yes"):
+            env_allow = True
+        else:
+            # On unified-memory GPUs (e.g. GB10), avoid double-buffering unswappable CUDA allocations by default.
+            env_allow = True
+            if self.dev.type == "cuda":
+                try:
+                    from fitq.convert.runtime.compat import is_unified_memory_device
+                    if is_unified_memory_device(self.dev):
+                        env_allow = False
+                except Exception:
+                    pass
+        self.enabled = bool(enabled and env_allow)
         self._pool: ThreadPoolExecutor | None = None
         self._stream: torch.cuda.Stream | None = None
         self._slot: tuple[Any, Future] | None = None
@@ -462,12 +474,20 @@ class ChunkAheadPrefetcher:
                 self._stream = torch.cuda.Stream(device=self.dev)
 
     def can_fit(self, est_bytes: int) -> bool:
-        """True when ``est_bytes`` fits comfortably inside ``45%`` of live available VRAM."""
+        """True when ``est_bytes`` fits comfortably inside ``45%`` of live available VRAM
+        (reserving >= 32 GiB free / 24 GiB OS headroom on unified-memory GPUs)."""
         if not self.enabled or self._pool is None:
             return False
         if self.dev.type != "cuda":
             return True
         avail_b = int(_cuda_avail_bytes(self.dev))
+        try:
+            from fitq.convert.runtime.compat import is_unified_memory_device
+            is_uni = bool(is_unified_memory_device(self.dev))
+        except Exception:
+            is_uni = False
+        if is_uni:
+            return avail_b >= (32 << 30) and int(est_bytes) <= int(0.45 * max(0, avail_b - (24 << 30)))
         return avail_b >= (4 << 30) and int(est_bytes) <= int(0.45 * avail_b)
 
     def submit(self, key: Any, fn: Callable[[], Any], *, est_bytes: int = 0) -> bool:
@@ -621,6 +641,13 @@ def run_decoupled_expert_sweeps(
                 for (_ok, oe), ot in tmp_got["orig"].items():
                     orig_by_e[int(oe)] = ot
                 del k_prep, res_k, tmp_got
+                if torch.device(dev).type == "cuda" and torch.cuda.is_available():
+                    try:
+                        from fitq.convert.runtime.compat import is_unified_memory_device
+                        if is_unified_memory_device(torch.device(dev)):
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
 
         for fc0, e0, _fk, _pos_sub, es_sub in unsaved_tasks:
             gs = sub_got_map[(fc0, e0)]
