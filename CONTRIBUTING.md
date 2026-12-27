@@ -100,12 +100,12 @@ python3 reader2/fitq_read.py --check vectors_v2/EXPECTED.json
 python3 reader2/fitq_read.py vectors_v2/single --list
 ```
 
-### 2. Python Unit Suite & Public Hygiene Gate (CPU)
+### 2. Python Unit Suite, Architecture Invariants & Public Hygiene Gate (CPU)
 ```bash
 CUDA_VISIBLE_DEVICES="" pytest -v
-CUDA_VISIBLE_DEVICES="" pytest tests/test_public_hygiene.py -v
+CUDA_VISIBLE_DEVICES="" pytest tests/test_architecture_invariants.py tests/test_public_hygiene.py -v
 ```
-All tests in `tests/` run cleanly from the repository root on CPU (GPU-only kernel proofs skip automatically when CUDA/ROCm/MPS is unavailable).
+All tests in `tests/` run cleanly from the repository root on CPU (GPU-only kernel proofs skip automatically when CUDA/ROCm/MPS is unavailable). `test_architecture_invariants.py` enforces repo-wide invariants on **every** PR, including module line-count ceilings (`<= 2,050` lines per core module, `<= 1,500` lines per family plugin).
 
 ### 3. FITQ 2.0 CUDA / ROCm Kernel Bit-Exactness & Speed Proofs (GPU)
 ```bash
@@ -126,8 +126,10 @@ We love community PRs — and we want your GPU hours to count! To keep `fitq` fa
 
 ### Track 1 — Speed, Memory & Kernel PRs
 - **0-bit exact output parity:** Prove bit-identical states and decoded weights (`torch.equal` / `max_abs == 0.0`, asserting `N > 0` compared) against the reference FITQ 2.0 encoder (`fitq2_viterbi.cu`) or baseline `weights_sha256`. Any intentional rounding change belongs in Track 2.
-- **Real hardware speedup (not `< 1%` noise):** Report paired, interleaved A/B wall-time measurements on real hardware (GPU model, driver/toolkit, batch size/code cells) showing a clear, reproducible win above thermal/clock jitter — not a single-run `< 1%` delta.
-- **Multi-architecture compile & safety:** Keep CUDA (`sm_80+`, including consumer `99 KiB` SMEM GPUs and Blackwell `sm_120`/`sm_121`), AMD ROCm/HIP (`Wave32`), and Apple Silicon Metal (`MPS`) paths building cleanly with zero register-spill regressions and zero unsafe warp/SMEM assumptions.
+- **Real target-hardware measurement (Draft until measured):** Report exact commands, warmup/repetition counts, GPU/CPU model, driver/toolkit, and paired, interleaved A/B wall-time measurements on real hardware showing a clear, reproducible win above thermal/clock jitter — not a single-run `< 1%` delta, and clearly distinguishing isolated microbench vs. end-to-end pipeline impact. **GPU/Metal PRs without real target-hardware parity and timing receipts must remain `Draft` until measured on hardware.**
+- **Peak-memory & wall-time non-regression (memory/streaming PRs):** PRs claiming RAM, VRAM, or disk reductions must report paired `before → after` peak RSS / peak VRAM **and** confirm wall-time non-regression on the affected stage.
+- **Sanitizer & multi-architecture safety:** Any new or modified CUDA/HIP kernel (`.cu`/`.cuh`) **must** include `compute-sanitizer` receipts (`--tool memcheck`, `--tool racecheck`, `--tool synccheck` = `0/0/0` errors) and keep CUDA (`sm_80+`, including consumer `99 KiB` SMEM GPUs and Blackwell `sm_120`/`sm_121`) and AMD ROCm/HIP (`Wave32`) paths building cleanly with zero register-spill regressions and zero unsafe warp/SMEM assumptions. Any Metal (`.metal`/`.mm`) change **must** include a real macOS shader compile (`python -m fitq.convert.enc.metal.build`) and runtime MPS parity receipt.
+- **I/O & crash-resume safety (streaming/sharding PRs):** Any change touching streaming I/O, sharded sidecars, journals, or checkpoint writers must include an interrupted-resume / crash-restart test proving existing slices are preserved (never silently truncated or overwritten).
 
 ### Track 2 — Quality, Algorithm & Default-Changing PRs
 - **Controlled 1-variable-at-a-time A/B:** Compare baseline vs. your change at **`<= +0 B` GPU weight size** (equal or smaller GPU VRAM footprint) and **equal calibration token count** — never compare a larger checkpoint or extra calibration tokens against a smaller baseline.
@@ -140,6 +142,11 @@ We love community PRs — and we want your GPU hours to count! To keep `fitq` fa
 - **`100%` real checkpoint tensor coverage:** Verify `0` unknown/unclassified tensors against real safetensors headers (via `fitq plan <MODEL>`), plus unit tests covering config detection, invalid-tensor refusal, forward/carry parity on a tiny synthetic model, and planted-fault controls.
 - **Contract suites PASS:** Both `tests/test_arch_plugin_contract.py` and `tests/test_architecture_invariants.py` must pass (`<= 2,050` lines per core module, `<= 1,500` lines per family plugin).
 - **Real checkpoint receipt (when hardware allows):** Include `fitq verify` output and `fitq eval` summary numbers on a real converted checkpoint, or clearly label header-only + synthetic verification.
+
+### Track 4 — Bug Fixes, I/O Safety & Tooling
+- **Failing-before / passing-after regression test:** Include a minimal automated test that reproduces the exact bug (fails on `main`, passes with your fix), plus a planted-fault or negative-path assertion where applicable.
+- **Blast-radius & legacy-caller check:** Verify compatibility with existing callers, legacy checkpoint/manifest layouts, partial shards, and non-standard construction paths (e.g., `object.__new__` / optional manifest fields).
+- **Offline & resume safety (when applicable):** Any PR touching Hugging Face Hub/cache resolution **must** include an automated test passing under `HF_HUB_OFFLINE=1` against a cached repo (zero network calls). Any PR touching checkpoint, shard, or journal writes **must** include a crash-restart / resume preservation test.
 
 ---
 
@@ -162,7 +169,9 @@ The following ideas look appealing on paper, were tested in controlled equal-byt
 ## Pull Request Checklist
 
 - **Focused scope & size:** One logical change per PR (`<= ~400` non-test lines unless pre-discussed in an issue), zero unrelated formatting or refactor churn.
-- **No silent fallbacks:** Unrecognized tensors, unknown MoE router classes, NaN/Inf values, and mismatched options must fail loudly with actionable errors.
-- **Proofs must be able to fail:** Include at least one planted-fault test (e.g., corrupting a weight, scale, or cross-layer carry slice) that asserts a non-trivial failure or output divergence.
-- **Honest verification labels:** Clearly state what was measured on real GPU hardware vs. verified on CPU/synthetic checkpoints, and pass `tests/test_public_hygiene.py`.
+- **Architecture invariants & module size ceilings:** `pytest tests/test_architecture_invariants.py` passes (`<= 2,050` lines per core module, `<= 1,500` lines per family plugin) on **every** PR.
+- **No silent fallbacks:** Unrecognized tensors, unknown MoE router classes, NaN/Inf values, missing required SHA-256 fields, and mismatched options must fail loudly with actionable errors.
+- **Offline & resume safety:** Any Hugging Face Hub/cache path passes under `HF_HUB_OFFLINE=1` with zero network calls; any streaming/sharding/checkpoint I/O path preserves existing slices across crash/resume.
+- **Proofs must be able to fail:** Include at least one planted-fault test (e.g., corrupting a weight, scale, manifest digest, or cross-layer carry slice) that asserts a non-trivial failure or output divergence.
+- **Honest verification labels & hardware receipts:** Clearly state exact commands run, pass/skip counts, and what was measured on real GPU/Metal hardware vs. CPU/synthetic checkpoints (keep unmeasured GPU/Metal Track 1 PRs in `Draft`), and pass `tests/test_public_hygiene.py`.
 - **Format stability:** Do not change the container v2 layout or decoder math in `FORMAT.md` without prior maintainer sign-off and matching updates to `check_spec_20.py`, `reader2/`, and `vectors_v2/`.
