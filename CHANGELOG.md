@@ -2,6 +2,34 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.3] — 2026-12-28
+
+> **Binary format unchanged:** Every checkpoint created by `2.0.3` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
+
+### New Converter, Calibration & Stats Capabilities
+- **Per-model calibration statistics repository & lossless `0.50×` `H_out` packing (PR `#107`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Adds `fitq stats` (`export`, `verify`, `info`) for portable per-model sensitivity & packed symmetric FP32 `H_out` repositories (0-bit identical round-trip at `~0.50×` shard size), strict 64-hex SHA-256 verification, `weights_only=True` legacy `.pt` loading, and full `HF_HUB_OFFLINE=1` / `--offline` cached-repo support.
+- **Direct Hugging Face calibration datasets & stream-aware JSONL ingest (PR `#106`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Supports loading calibration packs directly from Hugging Face dataset specs with offline cache fallback and deterministic stream/ordinal JSONL ordering.
+- **Single-pass concurrent multi-output conversion `--also-out` (PR `#65`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Converts multiple bit-rate targets from one shared capture/Hessian pass without recomputing activations or `H_in`/`H_out`.
+- **Padding-reduced calibration batching & write-once `sidecar-v1` carry storage (PRs `#99`, `#93`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Groups calibration rows by length while preserving exact logical row identities (`#99`) and introduces write-once `sidecar-v1` carry storage with crash-safe sharded resume for looped architectures (`glm_loop`, `kimi_k3`, `inkling2`, `#93`).
+
+### CUDA, Metal & CPU Speedups (0-Bit Exact)
+- **Fused CUDA `decode_tiles_u8` kernel & stream-mode healing speedups (PRs `#95`, `#96`, `#97`, thanks [`@adrienbrault`](https://github.com/adrienbrault)):**
+  - Adds fused CUDA `fitq2_fast_cuda` tile decoding for stream-mode FITQ 2.0 healing (`#97`), `MADV_RANDOM` + pipelined table gather & per-shard heal table caches (`#95`), and tuned teacher-only MoE offload, stream `eval_bs`, and DP layer-sync (`#96`).
+- **Apple Silicon Metal MPS Viterbi & packed matrix decoding (PRs `#86`, `#109`, thanks [`@linson007`](https://github.com/linson007)):**
+  - Cuts Metal Viterbi workspace and prunes provably losing transitions (`#86`), and decodes packed FITQ 2.0 matrices directly on Metal across all 15 codes (`#109`).
+- **MXFP4 fast lookup, CPU reader/writer & Hessian/capture speedups (PRs `#100`, `#101`, `#102`, `#104`, `#105`, `#108`, `#110`, `#111`, `#113`, thanks [`@linson007`](https://github.com/linson007)):**
+  - One-lookup MXFP4 byte-pair decoding (`~2.9–3.2×` CUDA speedup, `#111`), full-tile CPU word decoding (`#100`), direct FP32 byte-weight centering (`#105`), bounded packed table read & split-trellis packing scratch (`#110`, `#102`), direct file-order CPU tile packing (`#113`), zero-copy FP64 Hessian symmetrizing (`#101`), single-merge looped Hessians (`#104`), and reused valid-token indices in expert capture (`#108`).
+- **Fisher sensitivity memory & streaming improvements (PRs `#82`, `#83`, `#84`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Per-microbatch `history_pack` + whole-entry `DiskHistorySpill` + 4D padding masks (`#82`), forward GPU expert staging, chunked GPU `w_dn_col_e`, lazy `x_flat`, and opt-in streaming stand-ins (`#83`), plus `--chunk-rows` and `--act-spill` CLI flags (`#84`).
+
+### Bug Fixes, CI Stability & Docs
+- **Bug fixes & CI stability:** Unified-memory expert batching & prefetch UMA OOM guard (PR `#90`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)), `DenseHinEmitter` one-pass `row_chunk=None` fix (PR `#91`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)), DeepSeek-V4.1 `_BatchLookup` `cached.exact` guard (PR `#94`, thanks [`@adrienbrault`](https://github.com/adrienbrault)), and CPU CI recovery/parity test stabilization (PR `#103`, thanks [`@linson007`](https://github.com/linson007)).
+- **Spec & contributor docs:** Clarified `meta.model.config_sha256` vs `meta.source_files["config.json"].sha256` in `FORMAT.md` (Issue `#98`), and tightened PR evidence bars in `CONTRIBUTING.md` & `.github/pull_request_template.md` (`compute-sanitizer`, universal `<= 2,050`-line invariants, `HF_HUB_OFFLINE=1` & crash-resume checks, Track 4 bug-fix bar).
+
 ## [2.0.2] — 2026-12-27
 
 > **Binary format unchanged:** Every checkpoint created by `2.0.2` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
