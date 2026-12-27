@@ -249,294 +249,15 @@ def score_module_fisher_1bwd(
     }
 
 
-@torch.no_grad()
-def _eval_expert_chunk_parts(
-    ex_mod: nn.Module,
-    x_c: torch.Tensor,
-    w_gu_c: torch.Tensor,
-    w_dn_c: torch.Tensor,
-    offs_loc: torch.Tensor,
-    counts_loc: torch.Tensor,
-    inter_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute unweighted ``(h_clean, y_clean_unweighted)`` for one expert chunk ``[e0:e1]``."""
-    from fitq.convert.hout import _gmm
-    from fitq.convert.runner import apply_expert_gate
-
-    if x_c.shape[0] == 0:
-        empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
-        empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
-        return empty_h, empty_y
-    if x_c.is_cuda and w_gu_c.is_cuda and w_dn_c.is_cuda:
-        gu = _gmm(x_c, w_gu_c.transpose(-2, -1), offs_loc)
-        h = apply_expert_gate(ex_mod, gu, inter_dim)
-        y = _gmm(h, w_dn_c.transpose(-2, -1), offs_loc)
-        return h, y
-    h_parts: list[torch.Tensor] = []
-    y_parts: list[torch.Tensor] = []
-    s = 0
-    for idx_e, c in enumerate(counts_loc.tolist()):
-        if c == 0:
-            continue
-        xe = x_c[s : s + c]
-        gu_e = F.linear(xe, w_gu_c[idx_e].to(xe.device, xe.dtype))
-        h_e = apply_expert_gate(ex_mod, gu_e, inter_dim)
-        y_e = F.linear(h_e, w_dn_c[idx_e].to(xe.device, xe.dtype))
-        h_parts.append(h_e)
-        y_parts.append(y_e)
-        s += c
-    if not h_parts:
-        empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
-        empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
-        return empty_h, empty_y
-    return torch.cat(h_parts, dim=0), torch.cat(y_parts, dim=0)
-
-
-@torch.no_grad()
-def _eval_expert_chunk_down(
-    h_c: torch.Tensor,
-    w_dn_c: torch.Tensor,
-    offs_loc: torch.Tensor,
-    counts_loc: torch.Tensor,
-) -> torch.Tensor:
-    """Apply ``down_proj`` on precomputed ``h_c`` for one expert chunk ``[e0:e1]``."""
-    from fitq.convert.hout import _gmm
-
-    if h_c.shape[0] == 0:
-        return torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
-    if h_c.is_cuda and w_dn_c.is_cuda:
-        return _gmm(h_c, w_dn_c.transpose(-2, -1), offs_loc)
-    y_parts: list[torch.Tensor] = []
-    s = 0
-    for idx_e, c in enumerate(counts_loc.tolist()):
-        if c == 0:
-            continue
-        he = h_c[s : s + c]
-        y_parts.append(F.linear(he, w_dn_c[idx_e].to(he.device, he.dtype)))
-        s += c
-    return torch.cat(y_parts, dim=0) if y_parts else torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
-
-
-@torch.no_grad()
-def _score_fused_experts_chunked(
-    *,
-    ex_mod: nn.Module,
-    x_sorted: torch.Tensor,
-    wts_sorted: torch.Tensor,
-    tok_sorted: torch.Tensor,
-    exp_sorted: torch.Tensor,
-    row_sorted: torch.Tensor,
-    dom_sorted: torch.Tensor,
-    vm_sorted: torch.Tensor,
-    counts: torch.Tensor,
-    offs: torch.Tensor,
-    g_flat: torch.Tensor,
-    W_gu_clean: torch.Tensor,
-    W_dn_clean: torch.Tensor,
-    specs: list[str],
-    ref_spec: str,
-    gu_uid: str | None,
-    dn_uid: str | None,
-    gu_wq_by_sp: dict[str, torch.Tensor] | None,
-    dn_wq_by_sp: dict[str, torch.Tensor] | None,
-    n_experts: int,
-    n_probes: int,
-    bs_cur: int,
-    domains: list[str],
-    ls: str,
-    B: int,
-    c_slice: slice,
-    eff_exp_accum: str,
-    a_unit_by_spec: dict[str, dict[str, np.ndarray]],
-    exp_signed_coh: dict[str, dict[str, np.ndarray]],
-    exp_incoh_dom_acc: dict[str, dict[str, dict[str, np.ndarray]]],
-    cnt_acc: torch.Tensor | None,
-    e_dn_acc: torch.Tensor | None,
-    e_gu_acc: torch.Tensor | None,
-    w_dn_col_e: torch.Tensor | None,
-    a_shrink_by_uid: dict[str, np.ndarray] | None = None,
-    chunk_size: int = 48,
-) -> None:
-    """Single-pass chunked MoE expert scorer fusing routing energy, clean output, and gate_up/down stand-ins.
-
-    For CPU-offloaded experts (e.g. 25+ GiB/layer), streams each expert chunk once to ``dev`` via
-    ``F.grouped_mm``, reuses ``W_dn_clean`` for ``gate_up`` stand-ins, and reuses ``h_clean`` for
-    both routing energy and ``down`` stand-ins (eliminating 3 of 6 GEMMs and 2x PCIe H2D traffic).
-    """
-    dev = x_sorted.device
-    inter_dim = int(W_dn_clean.shape[-1])
-    n_dom = len(domains)
-    any_cpu_weights = (
-        W_gu_clean.device.type == "cpu"
-        or W_dn_clean.device.type == "cpu"
-        or any(w.device.type == "cpu" for w in (gu_wq_by_sp or {}).values())
-        or any(w.device.type == "cpu" for w in (dn_wq_by_sp or {}).values())
-    )
-    step = (
-        max(1, int(chunk_size))
-        if (any_cpu_weights or int(x_sorted.shape[0]) > 65536)
-        else max(1, int(n_experts))
-    )
-
-    offs_cpu = [0] + [int(v) for v in offs.detach().cpu().tolist()]
-    vm_f_all = vm_sorted.float()
-    bkey_all = exp_sorted * bs_cur + row_sorted
-    de_key_all = dom_sorted * n_experts + exp_sorted
-
-    def _accum_delta(kind_k: str, uid_k: str, sp: str, delta_c: torch.Tensor, s0: int, s1: int) -> None:
-        n_c = s1 - s0
-        dots = torch.empty((n_probes, n_c), dtype=torch.float32, device=dev)
-        tc_all = tok_sorted[s0:s1]
-        vc_all = vm_f_all[s0:s1]
-        for q0 in range(0, n_c, 16384):
-            q1 = min(n_c, q0 + 16384)
-            tc = tc_all[q0:q1]
-            dc = delta_c[q0:q1]
-            vc = vc_all[q0:q1]
-            for p_idx in range(n_probes):
-                ga = g_flat[p_idx].index_select(0, tc).float()
-                dots[p_idx, q0:q1] = (ga * dc).sum(dim=-1) * vc
-        a_er_np = _det_scatter_add_2d_f64(
-            n_probes, n_experts * bs_cur, bkey_all[s0:s1], dots.double()
-        ).reshape(n_probes, n_experts, bs_cur)
-        a_unit_by_spec[sp][uid_k][:, c_slice] += a_er_np.sum(axis=1)
-        if sp == ref_spec:
-            if eff_exp_accum == "coherent":
-                if ls not in exp_signed_coh[kind_k]:
-                    exp_signed_coh[kind_k][ls] = np.zeros((n_probes, n_experts, B), dtype=np.float64)
-                exp_signed_coh[kind_k][ls][:, :, c_slice] += a_er_np
-            else:
-                inc_np = _det_scatter_add_2d_f64(
-                    n_probes, n_dom * n_experts, de_key_all[s0:s1], dots.double().pow(2)
-                ).reshape(n_probes, n_dom, n_experts).mean(axis=0)
-                for di, dom in enumerate(domains):
-                    if ls not in exp_incoh_dom_acc[kind_k][dom]:
-                        exp_incoh_dom_acc[kind_k][dom][ls] = np.zeros(n_experts, dtype=np.float64)
-                    exp_incoh_dom_acc[kind_k][dom][ls] += inc_np[di]
-                del inc_np
-        del dots, a_er_np
-
-    for e0 in range(0, n_experts, step):
-        e1 = min(n_experts, e0 + step)
-        s0, s1 = offs_cpu[e0], offs_cpu[e1]
-        if s0 == s1:
-            continue
-        x_c = x_sorted[s0:s1]
-        w_c = wts_sorted[s0:s1]
-        counts_loc = counts[e0:e1]
-        offs_loc = (offs[e0:e1] - s0).to(torch.int32)
-
-        w_gu_c = W_gu_clean[e0:e1] if W_gu_clean.device == dev else W_gu_clean[e0:e1].to(dev, x_c.dtype)
-        w_dn_c = W_dn_clean[e0:e1] if W_dn_clean.device == dev else W_dn_clean[e0:e1].to(dev, x_c.dtype)
-        h_clean, y_clean_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_c, w_dn_c, offs_loc, counts_loc, inter_dim)
-        del w_gu_c
-        y_clean = y_clean_unw * w_c[:, None]
-
-        # Fuse free-routing energy from the exact clean intermediates we just computed!
-        if cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None and w_dn_col_e is not None:
-            vm_c = vm_sorted[s0:s1]
-            v_idx = torch.nonzero(vm_c, as_tuple=False).squeeze(-1)
-            if int(v_idx.numel()) > 0:
-                e_v = exp_sorted[s0:s1].index_select(0, v_idx)
-                d_v = dom_sorted[s0:s1].index_select(0, v_idx)
-                g2_v = w_c.index_select(0, v_idx).float().pow(2).double()
-                dn_v = y_clean_unw.index_select(0, v_idx).float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_v
-                gu_v = (
-                    h_clean.index_select(0, v_idx).float().pow(2).sum(dim=-1, dtype=torch.float64)
-                    * g2_v
-                    * w_dn_col_e.double().index_select(0, e_v)
-                )
-                flat_key = e_v * n_dom + d_v
-                _det_scatter_add_1d_f64(e_dn_acc.reshape(-1), flat_key, dn_v)
-                _det_scatter_add_1d_f64(e_gu_acc.reshape(-1), flat_key, gu_v)
-                cnt_acc.reshape(-1).add_(torch.bincount(flat_key, minlength=cnt_acc.numel()))
-        del y_clean_unw
-
-        # 0. Exact layer shrink-direction Fisher projection: a_shrink[p, r] = sum_{t,e in r} <g_p, y_clean> * vc.
-        if a_shrink_by_uid is not None and (dn_uid is not None or gu_uid is not None):
-            n_c = s1 - s0
-            dots_s = torch.empty((n_probes, n_c), dtype=torch.float32, device=dev)
-            tc_all = tok_sorted[s0:s1]
-            vc_all = vm_f_all[s0:s1]
-            for q0 in range(0, n_c, 16384):
-                q1 = min(n_c, q0 + 16384)
-                tc = tc_all[q0:q1]
-                yc = y_clean[q0:q1].float()
-                vc = vc_all[q0:q1]
-                for p_idx in range(n_probes):
-                    ga = g_flat[p_idx].index_select(0, tc).float()
-                    dots_s[p_idx, q0:q1] = (ga * yc).sum(dim=-1) * vc
-            a_sr_np = _det_scatter_add_2d_f64(
-                n_probes, bs_cur, row_sorted[s0:s1], dots_s.double()
-            )
-            for s_uid in (dn_uid, gu_uid):
-                if s_uid is not None:
-                    if s_uid not in a_shrink_by_uid:
-                        a_shrink_by_uid[s_uid] = np.zeros((n_probes, B), dtype=np.float64)
-                    a_shrink_by_uid[s_uid][:, c_slice] += a_sr_np
-            del dots_s, a_sr_np
-
-        # 1. gate_up stand-in(s): reuses w_dn_c still resident on GPU!
-        if gu_uid is not None and gu_wq_by_sp is not None:
-            for sp in specs:
-                W_gu_q = gu_wq_by_sp[sp]
-                w_gu_qc = W_gu_q[e0:e1] if W_gu_q.device == dev else W_gu_q[e0:e1].to(dev, x_c.dtype)
-                _h_q, y_q_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_qc, w_dn_c, offs_loc, counts_loc, inter_dim)
-                del w_gu_qc, _h_q
-                delta_gu = (y_q_unw * w_c[:, None] - y_clean).float()
-                del y_q_unw
-                _accum_delta("gate_up", gu_uid, sp, delta_gu, s0, s1)
-                del delta_gu
-        del w_dn_c
-
-        # 2. down stand-in(s): reuses h_clean directly (0 W_gu_clean copy, 0 gate_up GEMM)!
-        if dn_uid is not None and dn_wq_by_sp is not None:
-            for sp in specs:
-                W_dn_q = dn_wq_by_sp[sp]
-                w_dn_qc = W_dn_q[e0:e1] if W_dn_q.device == dev else W_dn_q[e0:e1].to(dev, x_c.dtype)
-                y_q_unw = _eval_expert_chunk_down(h_clean, w_dn_qc, offs_loc, counts_loc)
-                del w_dn_qc
-                delta_dn = (y_q_unw * w_c[:, None] - y_clean).float()
-                del y_q_unw
-                _accum_delta("down", dn_uid, sp, delta_dn, s0, s1)
-                del delta_dn
-        del h_clean, y_clean
-
-
 # ---------------------------------------------------------------------------------------------------- layer-streamed production runner
-def _eval_fused_experts_sorted(
-    ex_mod: nn.Module,
-    x_sorted: torch.Tensor,
-    w_gu: torch.Tensor,
-    w_dn: torch.Tensor,
-    offs: torch.Tensor,
-    wts_sorted: torch.Tensor,
-    counts: torch.Tensor,
-) -> torch.Tensor:
-    """Evaluate fused 3D MoE experts on pre-sorted tokens (uses ``F.grouped_mm`` on CUDA BF16, exact fallback on CPU)."""
-    from fitq.convert.hout import _gmm
-    from fitq.convert.runner import apply_expert_gate
-
-    inter_dim = int(w_dn.shape[-1])
-    if x_sorted.shape[0] == 0:
-        return torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
-    if x_sorted.is_cuda and w_gu.is_cuda and w_dn.is_cuda:
-        gu = _gmm(x_sorted, w_gu.transpose(-2, -1), offs)
-        h = apply_expert_gate(ex_mod, gu, inter_dim)
-        return _gmm(h, w_dn.transpose(-2, -1), offs) * wts_sorted[:, None]
-    # CPU / offloaded fallback
-    parts: list[torch.Tensor] = []
-    s = 0
-    for e_i, c in enumerate(counts.tolist()):
-        if c == 0:
-            continue
-        xe = x_sorted[s : s + c]
-        gu_e = F.linear(xe, w_gu[e_i].to(xe.device, xe.dtype))
-        h_e = apply_expert_gate(ex_mod, gu_e, inter_dim)
-        y_e = F.linear(h_e, w_dn[e_i].to(xe.device, xe.dtype)) * wts_sorted[s : s + c, None]
-        parts.append(y_e)
-        s += c
-    return torch.cat(parts, dim=0) if parts else torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
+from fitq.budget.sens_fast import (
+    _det_scatter_add_1d_f64,
+    _det_scatter_add_2d_f64,
+    _eval_expert_chunk_down,
+    _eval_expert_chunk_parts,
+    _eval_fused_experts_sorted,
+    _score_fused_experts_chunked,
+)
 
 
 from fitq.budget.sens_chunk import (
@@ -576,16 +297,14 @@ def _compute_w_dn_col_energy(
     *,
     chunk_size: int = 48,
 ) -> torch.Tensor:
-    """Compute per-expert ``sum(W_dn^2) / inter_dim`` on ``dev`` in bounded chunks (zero CPU FP32 loop)."""
+    """Compute per-expert ``sum(W_dn^2) / inter_dim`` on ``dev`` in bounded chunks (both CPU and GPU)."""
     n_experts = int(w_dn_d.shape[0])
     denom = float(max(1, int(inter_dim)))
-    if w_dn_d.device.type != "cpu" or dev.type != "cuda":
-        return w_dn_d.float().pow(2).sum(dim=(1, 2)).to(dev) / denom
     out = torch.empty((n_experts,), dtype=torch.float32, device=dev)
     step = max(1, int(chunk_size))
     for e0 in range(0, n_experts, step):
         e1 = min(n_experts, e0 + step)
-        wc = w_dn_d[e0:e1].to(dev, non_blocking=False)
+        wc = w_dn_d[e0:e1] if w_dn_d.device == dev else w_dn_d[e0:e1].to(dev, non_blocking=False)
         out[e0:e1] = wc.float().pow(2).sum(dim=(1, 2)) / denom
         del wc
     return out
@@ -610,6 +329,7 @@ def _build_layer_standin_deltas(
     sh_idx: int = 0,
     sh_num: int = 1,
     defer_unshared_experts: bool = False,
+    stream_expert_standins: bool = False,
 ) -> tuple[dict[int, dict[str, torch.Tensor]], dict[str, list[nn.Parameter]], dict[str, AllocUnit]]:
     """Build rotated stand-in quantized weights (or ``dW = W_q - W``) for all units on ``layer_mod``.
 
@@ -647,6 +367,8 @@ def _build_layer_standin_deltas(
             if shared_store is not None and u.is_expert and W.ndim == 3 and W.device.type == "cpu":
                 tname = f"{u.uid}_p{p_ord}"
                 shared_ex_items.append((tname, pid, p, seed + p_ord * 17))
+            elif stream_expert_standins and shared_store is None and u.is_expert and len(params) == 1 and W.ndim == 3:
+                continue  # deferred: quantized chunk-by-chunk on GPU inside _score_fused_experts_chunked
             else:
                 other_items.append((u, p_ord, pid, p, seed + p_ord * 17))
 
@@ -761,29 +483,6 @@ def _map_linear_modules_to_units(
                 dense_mod_map[mid][1].append((uid, pid))
 
     return dense_mod_map, expert_units
-
-
-def _det_scatter_add_1d_f64(out_flat: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> None:
-    """Deterministic FP64 scatter-add in index order (avoids CUDA FP64 atomicAdd drift)."""
-    if int(idx.numel()) == 0:
-        return
-    buf = np.zeros(int(out_flat.numel()), dtype=np.float64)
-    np.add.at(buf, idx.detach().cpu().numpy(), src.detach().cpu().numpy())
-    out_flat.add_(torch.from_numpy(buf).to(device=out_flat.device, dtype=torch.float64))
-
-
-def _det_scatter_add_2d_f64(
-    n_rows: int, n_cols: int, idx_1d: torch.Tensor, src_2d: torch.Tensor
-) -> np.ndarray:
-    """Deterministic FP64 row-wise scatter-add returning ``[n_rows, n_cols]`` numpy float64."""
-    out = np.zeros((n_rows, n_cols), dtype=np.float64)
-    if int(idx_1d.numel()) == 0:
-        return out
-    idx_np = idx_1d.detach().cpu().numpy()
-    src_np = src_2d.detach().cpu().numpy()
-    for r in range(n_rows):
-        np.add.at(out[r], idx_np, src_np[r])
-    return out
 
 
 @torch.no_grad()
@@ -1221,6 +920,10 @@ def run_fisher_sensitivity(
             _sp_dir = act_spill_root / _act_spill_dir_name()
             hist_store = _HistoryStore(arch, A, saved_w, _sp_dir if use_act_spill else None) if compact_history else None
             act_spill = _DiskActSpill(_sp_dir) if (use_act_spill and not compact_history) else None
+            stream_ex_standins = (
+                os.environ.get("FITQ_FISHER_STREAM_EXPERT_STANDINS", "0").strip().lower() in ("1", "on", "true", "yes")
+                and shared_expert_store is None
+            )
 
             ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
             ckpt_sig = _build_chunk_ckpt_signature(
@@ -1355,17 +1058,23 @@ def run_fisher_sensitivity(
                                     shx_prepop.submit(nxt_shx_l, min_fs_total_slots=2)
                             if is_moe:
                                 _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
-                            if hist_store is not None:
-                                h_cur = hist_store.run_app_forward(
-                                    arch, lmod, l_i, app_idx, c_ids, row_lens, c0, Bc, Sc,
-                                    fwd_bs, dtype, is_looped, (app_idx == A - 1), run_app,
-                                )
-                            else:
-                                assert h_cur is not None
-                                h_cur = fisher_forward(
-                                    h_cur, c_ids, groups,
-                                    lambda x, tok: run_app(arch, lmod, l_i, x, tok, app_idx, is_looped),
-                                )
+                            from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
+                            ex_mod_f, has_fused_ex_f = fused_experts_module(arch, lmod, is_moe)
+                            with (
+                                stage_clean_experts_on_gpu(ex_mod_f, dev, bwd_bs=fwd_bs, chunk_size=int(eff_offload_expert_chunk or 48))
+                                if (has_fused_ex_f and ex_mod_f is not None) else contextlib.nullcontext(False)
+                            ):
+                                if hist_store is not None:
+                                    h_cur = hist_store.run_app_forward(
+                                        arch, lmod, l_i, app_idx, c_ids, row_lens, c0, Bc, Sc,
+                                        fwd_bs, dtype, is_looped, (app_idx == A - 1), run_app,
+                                    )
+                                else:
+                                    assert h_cur is not None
+                                    h_cur = fisher_forward(
+                                        h_cur, c_ids, groups,
+                                        lambda x, tok: run_app(arch, lmod, l_i, x, tok, app_idx, is_looped),
+                                    )
                             release_layer_mod(arch, lmod)
                             del lmod
                     assert h_cur is not None
@@ -1424,7 +1133,10 @@ def run_fisher_sensitivity(
                         lmod = prefetcher.build(l_i, prev_l)
                         if is_moe:
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
-                        defer_ex_std = bool(shared_expert_store is None and huge_layer_vram)
+                        from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
+                        ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe)
+                        stream_ex_layer = bool(stream_ex_standins and has_fused_ex)
+                        defer_ex_std = bool(shared_expert_store is None and huge_layer_vram and not stream_ex_layer)
                         spec_w_by_pid, params_by_uid, unit_by_uid = _build_layer_standin_deltas(
                             lmod, l_i, arch.layer_prefix(l_i), l_units, st, specs,
                             dev=dev, base_seed=seed, rot_in_max=rot_in_max,
@@ -1435,34 +1147,15 @@ def run_fisher_sensitivity(
                             sh_idx=here_idx,
                             sh_num=sh_here,
                             defer_unshared_experts=defer_ex_std,
+                            stream_expert_standins=stream_ex_layer,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
                         if hout_acc is not None:
                             hout_acc.begin_layer(l_i, lmod)
-                        ex_mod = arch.experts(lmod) if (is_moe and hasattr(arch, "experts")) else None
-                        has_fused_ex = (
-                            ex_mod is not None
-                            and isinstance(getattr(ex_mod, "gate_up_proj", None), torch.Tensor)
-                            and ex_mod.gate_up_proj.ndim == 3
-                            and isinstance(getattr(ex_mod, "down_proj", None), torch.Tensor)
-                            and ex_mod.down_proj.ndim == 3
-                        )
                         cnt_acc = e_dn_acc = e_gu_acc = w_dn_col_e = None
                         rtap = None
                         if has_fused_ex and ex_mod is not None:
                             has_routed_energy = True
-                            inter_dim = int(ex_mod.down_proj.shape[-1])
-                            if l_i in w_dn_col_cache:
-                                w_dn_col_e = (
-                                    w_dn_col_cache.pop(l_i) if remaining_bwd_visits[l_i] <= 0 else w_dn_col_cache[l_i]
-                                )
-                            else:
-                                ex_chk = int(eff_offload_expert_chunk or 48)
-                                w_dn_col_e = _compute_w_dn_col_energy(
-                                    ex_mod.down_proj.data, inter_dim, dev, chunk_size=ex_chk,
-                                )
-                                if remaining_bwd_visits[l_i] > 0:
-                                    w_dn_col_cache[l_i] = w_dn_col_e
                             cnt_acc = torch.zeros((n_experts, len(domains)), dtype=torch.int64, device=dev)
                             e_dn_acc = torch.zeros((n_experts, len(domains)), dtype=torch.float64, device=dev)
                             e_gu_acc = torch.zeros((n_experts, len(domains)), dtype=torch.float64, device=dev)
@@ -1484,13 +1177,20 @@ def run_fisher_sensitivity(
                         buf_to_cpu = bool(has_fused_ex and ex_mod is not None and ex_mod.gate_up_proj.device.type == "cpu")
 
                         from fitq.budget.probe_replay import prepare_group
-                        from fitq.budget.sens_fast import stage_clean_experts_on_gpu
 
                         ex_chk = int(eff_offload_expert_chunk or 48)
                         with (
                             stage_clean_experts_on_gpu(ex_mod, dev, bwd_bs=bwd_bs, chunk_size=ex_chk)
                             if (has_fused_ex and ex_mod is not None) else contextlib.nullcontext(False)
                         ):
+                            if has_fused_ex and ex_mod is not None:
+                                inter_dim = int(ex_mod.down_proj.shape[-1])
+                                if l_i in w_dn_col_cache:
+                                    w_dn_col_e = w_dn_col_cache.pop(l_i) if remaining_bwd_visits[l_i] <= 0 else w_dn_col_cache[l_i]
+                                else:
+                                    w_dn_col_e = _compute_w_dn_col_energy(ex_mod.down_proj.data, inter_dim, dev, chunk_size=ex_chk)
+                                    if remaining_bwd_visits[l_i] > 0:
+                                        w_dn_col_cache[l_i] = w_dn_col_e
                             for i in range(0, Bc, bwd_bs):
                                 j = min(Bc, i + bwd_bs)
                                 bs_cur = j - i
@@ -1641,7 +1341,9 @@ def run_fisher_sensitivity(
                                     (
                                         x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted,
                                         dom_sorted, vm_sorted, counts, offs, g_flat,
-                                    ) = pack_buffered_expert_captures(ex_score_bufs, dom_of_row, n_experts, dev)
+                                    ) = pack_buffered_expert_captures(
+                                        ex_score_bufs, dom_of_row, n_experts, dev, materialize_x_sorted=False,
+                                    )
                                     ex_score_bufs.clear()
                                     v_pos = torch.nonzero(vm_sorted, as_tuple=False).squeeze(-1)
                                     if int(v_pos.numel()) > 0:
@@ -1661,43 +1363,21 @@ def run_fisher_sensitivity(
                                         )
                                     gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
                                     dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
+                                    gu_sd = _unit_seed(gu_uid, seed) if (stream_ex_standins and gu_uid is not None and not gu_wq) else None
+                                    dn_sd = _unit_seed(dn_uid, seed) if (stream_ex_standins and dn_uid is not None and not dn_wq) else None
                                     _score_fused_experts_chunked(
-                                        ex_mod=ex_mod,
-                                        x_sorted=x_sorted,
-                                        wts_sorted=wts_sorted,
-                                        tok_sorted=tok_sorted,
-                                        exp_sorted=exp_sorted,
-                                        row_sorted=row_sorted,
-                                        dom_sorted=dom_sorted,
-                                        vm_sorted=vm_sorted,
-                                        counts=counts,
-                                        offs=offs,
-                                        g_flat=g_flat,
-                                        W_gu_clean=W_gu_clean,
-                                        W_dn_clean=W_dn_clean,
-                                        specs=specs,
-                                        ref_spec=ref_spec,
-                                        gu_uid=gu_uid,
-                                        dn_uid=dn_uid,
-                                        gu_wq_by_sp=gu_wq,
-                                        dn_wq_by_sp=dn_wq,
-                                        n_experts=n_experts,
-                                        n_probes=n_probes,
-                                        bs_cur=Bc,
-                                        domains=domains,
-                                        ls=ls,
-                                        B=B,
-                                        c_slice=slice(c0, c1),
-                                        eff_exp_accum=eff_exp_accum,
-                                        a_unit_by_spec=a_unit_by_spec,
-                                        exp_signed_coh=exp_signed_coh,
-                                        exp_incoh_dom_acc=exp_incoh_dom_acc,
-                                        cnt_acc=cnt_acc,
-                                        e_dn_acc=e_dn_acc,
-                                        e_gu_acc=e_gu_acc,
-                                        w_dn_col_e=w_dn_col_e,
-                                        a_shrink_by_uid=a_shrink_by_uid,
-                                        chunk_size=ex_chk,
+                                        ex_mod=ex_mod, x_sorted=x_sorted, wts_sorted=wts_sorted, tok_sorted=tok_sorted,
+                                        exp_sorted=exp_sorted, row_sorted=row_sorted, dom_sorted=dom_sorted,
+                                        vm_sorted=vm_sorted, counts=counts, offs=offs, g_flat=g_flat,
+                                        W_gu_clean=W_gu_clean, W_dn_clean=W_dn_clean, specs=specs, ref_spec=ref_spec,
+                                        gu_uid=gu_uid, dn_uid=dn_uid, gu_wq_by_sp=gu_wq, dn_wq_by_sp=dn_wq,
+                                        n_experts=n_experts, n_probes=n_probes, bs_cur=Bc, domains=domains, ls=ls,
+                                        B=B, c_slice=slice(c0, c1), eff_exp_accum=eff_exp_accum,
+                                        a_unit_by_spec=a_unit_by_spec, exp_signed_coh=exp_signed_coh,
+                                        exp_incoh_dom_acc=exp_incoh_dom_acc, cnt_acc=cnt_acc, e_dn_acc=e_dn_acc,
+                                        e_gu_acc=e_gu_acc, w_dn_col_e=w_dn_col_e, a_shrink_by_uid=a_shrink_by_uid,
+                                        chunk_size=ex_chk, x_flat_unindexed=True, gu_seed=gu_sd, dn_seed=dn_sd,
+                                        rot_in_max=rot_in_max,
                                     )
                                     if gu_uid is not None and experts_are_gated:
                                         shrink_gated_uids.add(gu_uid)
@@ -1724,7 +1404,7 @@ def run_fisher_sensitivity(
                         W_gu_clean = W_dn_clean = gu_wq = dn_wq = None
                         release_layer_mod(arch, lmod)
                         del lmod, ex_mod, x_app_all, spec_w_by_pid, params_by_uid, unit_by_uid, dense_mod_map, expert_units
-                        if defer_ex_std and dev.type == "cuda" and torch.cuda.is_available():
+                        if (defer_ex_std or stream_ex_layer) and dev.type == "cuda" and torch.cuda.is_available():
                             torch.cuda.empty_cache()
                 chunk_ple_stack.close()
                 del G_cur
