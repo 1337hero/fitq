@@ -142,7 +142,7 @@ def _run_driver_20_sharded(
         "--model", str(model_dir),
         "--text", str(calib_dir),
         "--bits", bits,
-        "--format", "2.0-dev",
+        "--format", "2.0",
         "--starts", "1",
         "--shard-gb", "0.0001",
         "--out", str(out_dir),

@@ -104,7 +104,7 @@ def quantize_activation_a8(
         if k_rank % int(U.b) != 0:
             raise ValueError(
                 f"A8 TP={tp} simulation requires rot_in={U.b} to divide K/tp={k_rank} "
-                f"(checkpoint was not quantized with --tp-safe {tp})"
+                f"(re-convert with default FITQ 2.0 universal TP or cap input blocks via --rot-in-max)"
             )
         if b_eff is not None and (k_rank % b_eff) != 0:
             raise ValueError(

@@ -70,8 +70,10 @@ def test_quantize_activation_a8_tp2_refuses_non_tp_safe_rot_in():
     """Planted fault: rot_in=64 cannot be split across TP=2 for K=64 (K/tp=32 < rot_in=64)."""
     U_unsafe = RHT(64, seed=7, max_block=64)
     x = torch.randn(2, 64, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="tp-safe 2"):
+    with pytest.raises(ValueError, match="rot_in=64 to divide K/tp=32") as exc_info:
         quantize_activation_a8(x, U_unsafe, tp_ranks=2)
+    assert "--tp-safe" not in str(exc_info.value)
+    assert "--rot-in-max" in str(exc_info.value)
 
 
 def test_eval_cli_sim_tp_validation():

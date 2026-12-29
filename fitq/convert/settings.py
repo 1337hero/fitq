@@ -581,10 +581,62 @@ def for_model(model_dir, file=None) -> ModelSettings:
     return _MODELS[d]
 
 
+def tp_spec_for_checkpoint(folder: Path | str | None = None, meta: dict | None = None) -> TPSpec | None:
+    """Resolve a registered model family's ``TPSpec`` from a checkpoint folder or manifest metadata.
+
+    Pure-JSON lookup against registered ``fitq/format/models/*.json`` specs only (never invokes
+    generic HF/transformers introspection or imports ``torch``); returns ``None`` if no registered
+    family spec matches cleanly.
+    """
+    cfg: dict | None = None
+    folder_p = Path(folder) if folder is not None else None
+    if folder_p is not None:
+        cfg_p = folder_p / "config.json"
+        if cfg_p.is_file():
+            try:
+                loaded = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("model_type"):
+                    cfg = loaded
+            except (OSError, ValueError):
+                cfg = None
+    if cfg is None and isinstance(meta, dict):
+        m_obj = meta.get("model")
+        if isinstance(m_obj, dict):
+            m_cfg = m_obj.get("config")
+            if isinstance(m_cfg, dict) and m_cfg.get("model_type"):
+                cfg = m_cfg
+            elif isinstance(m_obj.get("model_type"), str) and m_obj["model_type"]:
+                cfg = {"model_type": m_obj["model_type"]}
+        if cfg is None:
+            s_obj = meta.get("source")
+            if isinstance(s_obj, dict) and isinstance(s_obj.get("model_type"), str) and s_obj["model_type"]:
+                cfg = {"model_type": s_obj["model_type"]}
+        if cfg is None:
+            d_obj = meta.get("drafter")
+            d_tgt = d_obj.get("target") if isinstance(d_obj, dict) else None
+            if isinstance(d_tgt, dict) and isinstance(d_tgt.get("model_type"), str) and d_tgt["model_type"]:
+                cfg = {"model_type": d_tgt["model_type"]}
+    if not isinstance(cfg, dict):
+        return None
+    mt = cfg.get("model_type")
+    if not isinstance(mt, str) or not mt:
+        return None
+    hits = [s for s in available() if mt in s.model_types]
+    if not hits:
+        return None
+    variants = [s for s in hits if s.matches_config(cfg)]
+    if not variants:
+        return None
+    pick = [s for s in variants if _template_holds(s, folder_p)] or [s for s in variants if not s.template_contains]
+    if len(pick) != 1:
+        return None
+    return pick[0].caps.tp_spec
+
+
 __all__ = [
     "CODE_PATHS", "CarrySpec", "ConfigMismatch", "DEFAULT_FP32_LEAVES", "DIR", "FORMAT", "KINDS",
     "LEGACY_LAYER_TYPES", "ModelCapabilities", "ModelSettings", "REQUIRED",
     "SettingsError", "TPSpec", "available", "compute_carry_spec", "discover_family_code_paths",
     "discover_hf_classes", "evaluate", "for_config", "for_model", "generic_dense_settings",
-    "generic_hf_settings", "load", "register_code_path",
+    "generic_hf_settings", "load", "register_code_path", "tp_spec_for_checkpoint",
 ]

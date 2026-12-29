@@ -270,7 +270,7 @@ def _write_synthetic_fitq2_ckpt(
     )
     from fitq.format.hadamard import RHT
 
-    cc = CodeChoice("fq4", effort="fast", snapshot="2.0-dev", starts=1)
+    cc = CodeChoice("fq4", effort="fast", snapshot="2.0", starts=1)
     out_dir.mkdir(parents=True, exist_ok=True)
     sf = source_files_meta(orig_dir)
     copy_source_files(orig_dir, out_dir, sf)
@@ -331,7 +331,7 @@ def _write_synthetic_fitq2_ckpt(
             writer.add(ExactTensor(name=name, tensor=w.to(torch.bfloat16)))
 
     meta = {
-        "snapshot": "2.0-dev",
+        "snapshot": "2.0",
         "partial": None,
         "source_files": sf,
         "names": {

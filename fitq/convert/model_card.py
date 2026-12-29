@@ -17,12 +17,13 @@ from typing import Any
 from fitq.budget import memory as mem
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.runtime.atomic import atomic_write_text
+from fitq.convert.settings import tp_spec_for_checkpoint
 from fitq.format import codes as fitq_codes
 from fitq.format import header as hx
 from fitq.format.hadamard import (
-    TP_COL_SHARDED_SUFFIXES,
-    TP_ROW_SHARDED_SUFFIXES,
     is_fused_gate_up_name,
+    is_tp_col_sharded,
+    is_tp_row_sharded,
     native_tp_compatibility,
 )
 
@@ -161,14 +162,14 @@ def parse_source_license(source_model_dir: Path | str | None) -> str | None:
     return None
 
 
-def _is_col_sharded_tensor(name: str) -> bool:
+def _is_col_sharded_tensor(name: str, tp_spec=None) -> bool:
     stem = name[: -len(".weight")] if name.endswith(".weight") else name
-    return stem.endswith(TP_COL_SHARDED_SUFFIXES)
+    return is_tp_col_sharded(f"L0.in.{stem}", tp_spec=tp_spec)
 
 
-def _is_row_sharded_tensor(name: str) -> bool:
+def _is_row_sharded_tensor(name: str, tp_spec=None) -> bool:
     stem = name[: -len(".weight")] if name.endswith(".weight") else name
-    return stem.endswith(TP_ROW_SHARDED_SUFFIXES)
+    return is_tp_row_sharded(f"L0.out.{stem}", tp_spec=tp_spec)
 
 
 def _is_fused_gate_up_tensor(name: str, shape: list, tensors: dict) -> bool:
@@ -216,6 +217,7 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
     row_sharded: list[tuple[int, int]] = []
     fused_gate_up: list[tuple[int, int]] = []
 
+    tp_spec = tp_spec_for_checkpoint(folder, meta=meta)
     for name, e in sorted(tensors.items()):
         kind = str(e.get("kind") or "")
         role = str(e.get("role") or "other")
@@ -277,11 +279,11 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
                 code_bpw[c] = cb
 
         if kind in ("packed", "plain8") and isinstance(shape, list) and len(shape) >= 2:
-            if _is_col_sharded_tensor(name):
+            if _is_col_sharded_tensor(name, tp_spec=tp_spec):
                 col_sharded.append((int(shape[-1]), int(e.get("rot_in") or 1)))
             if _is_fused_gate_up_tensor(name, shape, tensors):
                 fused_gate_up.append((int(shape[-2]), int(e.get("rot_out") or 1)))
-            elif _is_row_sharded_tensor(name):
+            elif _is_row_sharded_tensor(name, tp_spec=tp_spec):
                 row_sharded.append((int(shape[-2]), int(e.get("rot_out") or 1)))
 
     try:

@@ -528,7 +528,8 @@ def _apply_hx_layer(
             if k_lin % eff_sim_tp != 0 or (k_lin // eff_sim_tp) % int(u_in.b) != 0:
                 raise EvalError(
                     f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with {tname!r} "
-                    f"(K={k_lin}, rot_in={u_in.b}; checkpoint requires --tp-safe {eff_sim_tp})"
+                    f"(K={k_lin}, rot_in={u_in.b}; K/{eff_sim_tp} must divide by rot_in — "
+                    f"re-convert with default FITQ 2.0 universal TP or cap input blocks via --rot-in-max)"
                 )
             lin_tp = eff_sim_tp
         if u_in is not None and isinstance(mod, nn.Linear) and type(mod).forward is nn.Linear.forward:
@@ -717,7 +718,8 @@ def _apply_hx_layer(
                 if u_chk is not None and (dn_k % eff_sim_tp != 0 or (dn_k // eff_sim_tp) % int(u_chk.b) != 0):
                     raise EvalError(
                         f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with expert {e_chk} down "
-                        f"(K={dn_k}, rot_in={u_chk.b}; checkpoint requires --tp-safe {eff_sim_tp})"
+                        f"(K={dn_k}, rot_in={u_chk.b}; K/{eff_sim_tp} must divide by rot_in — "
+                        f"re-convert with default FITQ 2.0 universal TP or cap input blocks via --rot-in-max)"
                     )
 
         want_gu_lo = bool(use_a8 and gu_dtype == torch.bfloat16 and any(u is not None for u in u_gu_list))

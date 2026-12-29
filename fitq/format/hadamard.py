@@ -177,6 +177,9 @@ def is_tp_col_sharded(key: str, tp_spec=None) -> bool:
         return False
     stripped = _strip_wrapper_suffix(key, tp_spec=tp_spec)
     if tp_spec is not None:
+        repl = getattr(tp_spec, "replicated", ()) if not isinstance(tp_spec, dict) else (tp_spec.get("replicated") or ())
+        if repl and stripped.endswith(tuple(f".{r.lstrip('.')}" for r in repl if isinstance(r, str) and r)):
+            return False
         extra = getattr(tp_spec, "col_sharded", ()) if not isinstance(tp_spec, dict) else (tp_spec.get("col_sharded") or ())
         return stripped.endswith(UNIVERSAL_TP_COL_SHARDED_SUFFIXES + tuple(extra))
     return stripped.endswith(TP_COL_SHARDED_SUFFIXES)
