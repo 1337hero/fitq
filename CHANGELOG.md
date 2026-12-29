@@ -2,6 +2,35 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.4] — 2026-12-30
+
+> **Binary format unchanged:** Every checkpoint created by `2.0.4` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
+
+### New Models, Sensitivity & Calibration
+- **`NemoChonk-Flash-422B` support (PR `#121`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Adds the `nemochonk` model profile and family plugin supporting conversion directly from the consolidated `NemoChonk-Flash-422B` checkpoint.
+- **Chat-template reasoning controls & fail-closed fallback guard (PR `#152`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Maps `high` `reasoning_effort` aliases, detects `preserved_thinking` templates, and fails closed instead of falling back silently when a tokenizer chat template cannot apply the requested reasoning control.
+- **Offloaded Fisher stand-ins, Gram capture & multi-output fixes (PRs `#138`, `#140`, `#144`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Defaults chunked expert stand-ins on the CPU-offloaded Fisher path with unified-memory CUDA cache hygiene (`#140`), updates only the lower triangle of the expert activation Gram during capture (`#138`), and propagates shared MTP stats while guarding `write_procs=None` in `run.json` during `--also-out` multi-output runs (`#144`).
+
+### Healing, Verification & Model Correctness
+- **Healing guard damped fallback sweep, `--alpha` flag & streaming page-cache tuning (PRs `#146`, `#149`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - Adds a damped fallback sweep on general-quality guard triggers, exposes `--alpha`, and captures per-eval `s_row` snapshots (`#146`); adds stream-mode `POSIX_FADV_DONTNEED` page-cache eviction and `MADV_WILLNEED` prefetch during healing (`#149`).
+- **DeepSeek-V4.1 sparse-attention checkpointing & FUSE/SSHFS warning reuse (PRs `#151`, `#129`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - Keeps the `deepseek_v41` sparse-attention autograd path invariant under gradient checkpointing (`#151`) and reuses the Linux FUSE/SSHFS startup warning from `#62` inside `fitq.convert.driver` (`#129`).
+- **`qwen4_exp` MTP exact mixer parity (PR `#139`, thanks [`@BlivionIaG`](https://github.com/BlivionIaG)):**
+  - Keeps the MTP final `hyper_connection_mixer` exact to match the trunk.
+- **`tp_spec`-aware native TP verification & stale `--tp-safe` cleanup (Issue `#122`):**
+  - Resolves registered model `TPSpec` from `config.json` or manifest metadata in `fitq verify` and model-card checks so replicated projections (such as `GLM-5.3-Flash` `self_attn.indexer.wk`) are not misclassified as row-sharded `TP=1`, replaces stale `--tp-safe` hints in `a8.py`/`eval_weights.py` with FITQ 2.0 universal TP / `--rot-in-max` guidance, and fixes `v2.0` snapshot assertions in CUDA adapter/eval test fixtures.
+
+### CPU & Source-Decode Speedups (0-Bit Exact)
+- **Fast CPU decoding, replay, `H_out`, LDLQ & evaluation (PRs `#115`, `#116`, `#117`, `#118`, `#119`, `#123`, `#124`, `#125`, `#126`, `#141`, `#142`, thanks [`@linson007`](https://github.com/linson007)):**
+  - One-lookup NVFP4 byte-pair decoding (`#117`), FP8 edge-scale block broadcasting (`#118`), lower-memory CPU MXFP8 source decoding (`#125`), direct complete packed table ring decoding (`#115`), avoiding cached MoE route rescans during replay (`#119`), bounded CPU `H_out` finite validation scratch (`#116`), faster large CPU `H_out` triangle copies (`#124`), reused row offsets when verifying packed `H_out` exports (`#123`), bounded CPU finite scans during LDLQ Hessian preparation (`#126`), reduced CPU logit finiteness scan overhead (`#141`), and reusing unique top-5 winners for CPU eval top-1 agreement (`#142`).
+
+### Platform & Test Suite Portability
+- **macOS & cgroup-aware CI/test fixes:** Skips CUDA/ROCm trellis encoder tests on Macs without CUDA/ROCm (PR `#133`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)), fixes two platform-specific macOS test assertions (PR `#134`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)), and isolates synthetic RAM gauge and stream budget tests from host cgroup limits (PR `#114`, thanks [`@loaff123`](https://github.com/loaff123)).
+
 ## [2.0.3] — 2026-12-28
 
 > **Binary format unchanged:** Every checkpoint created by `2.0.3` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
