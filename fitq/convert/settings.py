@@ -169,6 +169,57 @@ def _compile_capabilities(doc: dict) -> ModelCapabilities:
     )
 
 
+def _validate_loop_passes(tc: dict, lc: dict, cs: dict, passes) -> None:
+    """Fail loudly on invalid loop pass counts or loop-weight count mismatches."""
+    strict = bool(cs.get("loop_all_layers") or cs.get("loop_weight_keys"))
+    if strict and passes is not None:
+        if type(passes) is not int or passes < 1:
+            raise SettingsError(f"carry_stream: loop_passes must be an integer >= 1, got {passes!r}")
+    for k in cs.get("loop_weight_keys") or ():
+        lw = tc.get(k)
+        if lw is None and isinstance(lc, dict):
+            lw = lc.get(k)
+        if lw is not None:
+            if not isinstance(lw, (list, tuple)):
+                raise SettingsError(f"carry_stream: {k!r} must be a list/tuple, got {lw!r}")
+            if lw:
+                expected = len(lw) + 1
+                if passes is None or type(passes) is not int or passes != expected:
+                    raise SettingsError(
+                        f"carry_stream: {k!r} implies {expected} loop passes, but loop_passes={passes!r}"
+                    )
+
+
+def resolve_loop_passes(tc: dict, cs: dict, n_layers: int | None = None) -> tuple[int | None, int | None, object, dict[int, int]]:
+    """Resolve and validate looped schedule bounds/passes without evaluating carry width or ``extra_width``."""
+    lc = tc.get("loop_config") or {}
+
+    def _first(keys):
+        for k in keys:
+            v = tc.get(k)
+            if v is not None:
+                return v
+            if isinstance(lc, dict) and k in lc and lc[k] is not None:
+                return lc[k]
+        return None
+
+    ls = _first(cs.get("loop_start_keys") or ("loop_layer_index_start", "core_start", "loop_start_layer"))
+    le = _first(cs.get("loop_end_keys") or ("loop_layer_index_end", "core_end", "loop_end_layer"))
+    if ls is not None and (count := _first(cs.get("loop_count_keys") or ())) is not None:
+        le = int(ls) + int(count)
+    passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"))
+    _validate_loop_passes(tc, lc, cs, passes)
+    if passes is not None and ls is None and le is None and bool(cs.get("loop_all_layers")) and n_layers is not None:
+        ls, le = 0, n_layers
+
+    loop_passes: dict[int, int] = {}
+    if ls is not None and le is not None and passes is not None and n_layers is not None:
+        ls_i, le_i, p_i = int(ls), int(le), int(passes)
+        if p_i > 1 and 0 <= ls_i < le_i <= n_layers:
+            loop_passes = {l: p_i for l in range(ls_i, le_i)}
+    return ls, le, passes, loop_passes
+
+
 def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> CarrySpec:
     """Single source of truth for HC multiplicity, looped schedule passes, and carry width multiplier."""
     tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
@@ -188,18 +239,8 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> 
     hc_raw = _first(cs.get("hc_mult_keys") or ("hc_count", "hc_mult"))
     hc_mult = max(1, int(hc_raw)) if (hc_raw is not None and not isinstance(hc_raw, bool) and int(hc_raw) >= 1) else 1
 
-    ls = _first(cs.get("loop_start_keys") or ("loop_layer_index_start", "core_start", "loop_start_layer"))
-    le = _first(cs.get("loop_end_keys") or ("loop_layer_index_end", "core_end", "loop_end_layer"))
-    if ls is not None and (count := _first(cs.get("loop_count_keys") or ())) is not None:
-        le = int(ls) + int(count)
-    passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"))
+    ls, le, passes, loop_passes = resolve_loop_passes(tc, cs, n_layers)
     block = _first(cs.get("attn_res_block_keys") or ("n_layers_per_attn_res_block",))
-
-    loop_passes: dict[int, int] = {}
-    if ls is not None and le is not None and passes is not None:
-        ls_i, le_i, p_i = int(ls), int(le), int(passes)
-        if p_i > 1 and 0 <= ls_i < le_i <= n_layers:
-            loop_passes = {l: p_i for l in range(ls_i, le_i)}
 
     has_attn_res = block is not None and not isinstance(block, bool) and int(block) >= 1
     has_history = bool(loop_passes) or has_attn_res
@@ -432,6 +473,9 @@ class ModelSettings:
         return default
 
     def kv_bytes_per_token(self, tc: dict) -> int:
+        cs = self.arch.get("carry_stream") or {}
+        if cs.get("loop_all_layers") or cs.get("loop_weight_keys"):
+            resolve_loop_passes(tc, cs)
         return int(evaluate(self.memory["kv_bytes_per_token"], tc, self.arch.get("layer_types_key", "layer_types")))
 
     def host_side(self, name: str) -> bool:
