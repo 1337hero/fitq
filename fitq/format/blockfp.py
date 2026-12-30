@@ -977,6 +977,19 @@ def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]
     for k in sorted(headers):
         if k not in out and k.endswith(_ACTIVATION_SCALE_SUFFIXES):
             comp.add(k)
+    # Optional MXFP8 weight calibration scales (*.qscale_weight) paired with 2D/3D full-precision float weights
+    # (some BF16-core checkpoints ship unused calibration scales alongside BF16 weights).
+    for k in sorted(headers):
+        if k not in out and k not in comp and k.endswith(".qscale_weight"):
+            wk = k[: -len(".qscale_weight")] + ".weight"
+            wh = headers.get(wk)
+            if (
+                wh is not None
+                and wh.get("dtype") in ("BF16", "F16", "F32")
+                and len(wh.get("shape") or ()) in (2, 3)
+                and headers[k].get("dtype") in (*E8M0_DTYPES, *_FP8_FLOAT_SCALE_DTYPES)
+            ):
+                comp.add(k)
     orphans = sorted(k for k in headers if k.endswith(_ORPHAN_SCALE_SUFFIXES) and k not in comp)
     if orphans:
         raise BlockFPError(f"orphan block-scaled companion tensor(s) with no matching weight: {orphans[:3]}")
