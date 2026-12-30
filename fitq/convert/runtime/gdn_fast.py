@@ -55,8 +55,19 @@ class _ScopedMatmulIEEE:
 
 
 def fast_gdn_enabled(dev=None) -> bool:
-    from fitq.convert.runtime.compat import triton_cuda_arch_ok
-    return _HAS_TRITON and fast_gdn_requested() and triton_cuda_arch_ok(dev)
+    if not (_HAS_TRITON and fast_gdn_requested()):
+        return False
+    from fitq.convert.runtime.compat import _cuda_device_capability, triton_cuda_arch_ok
+    if dev is not None:
+        return triton_cuda_arch_ok(dev)
+    if getattr(torch.version, "hip", None):
+        return True
+    try:
+        return _cuda_device_capability(None)[0] >= 8
+    except Exception:
+        # CPU-only environment (no CUDA runtime/driver): allow wrapper installation;
+        # actual kernel dispatch checks tensor.is_cuda and device capability.
+        return True
 
 
 # ==============================================================================
@@ -328,8 +339,8 @@ def fast_causal_conv1d_fn(
     """Drop-in Triton replacement for transformers ``causal_conv1d_fn``."""
     act = None if activation is None else str(activation).lower()
     if (
-        not fast_gdn_enabled()
-        or not hidden_states.is_cuda
+        not hidden_states.is_cuda
+        or not fast_gdn_enabled(hidden_states.device)
         or hidden_states.ndim != 3
         or weight.ndim != 2
         or weight.shape[-1] > 8
@@ -714,9 +725,9 @@ def _can_use_fast_chunk_gdn(
     chunk_size: int,
     kwargs: dict[str, Any],
 ) -> bool:
-    if not fast_gdn_enabled():
-        return False
     if not (query.is_cuda and key.is_cuda and value.is_cuda):
+        return False
+    if not fast_gdn_enabled(query.device):
         return False
     if chunk_size != 64:
         return False
@@ -775,8 +786,8 @@ def make_fast_causal_conv1d(fallback_fn):
     ):
         act = None if activation is None else str(activation).lower()
         if (
-            not fast_gdn_enabled()
-            or not hidden_states.is_cuda
+            not hidden_states.is_cuda
+            or not fast_gdn_enabled(hidden_states.device)
             or hidden_states.ndim != 3
             or weight.ndim != 2
             or weight.shape[-1] > 8

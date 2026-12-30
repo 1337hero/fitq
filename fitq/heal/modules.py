@@ -179,7 +179,12 @@ def _gate_without_weights(experts: nn.Module):
     owner = copy.copy(experts)
     owner._parameters = {}
     owner._buffers = {}
-    owner._modules = {}
+    # Keep stateless activation submodules (e.g. Qwen2Moe/Qwen3_5Moe ``act_fn = nn.SiLU()``)
+    # while dropping every weight- or buffer-bearing child module.
+    owner._modules = {
+        k: m for k, m in experts._modules.items()
+        if m is not None and next(m.parameters(), None) is None and next(m.buffers(), None) is None
+    }
     owner.__dict__.pop("forward", None)   # a patched forward is bound to the module with the weights
     return owner._apply_gate
 
