@@ -17,6 +17,7 @@ import torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.convert.runtime import prof
+from fitq.convert import dead_neurons, expert_fired
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.capture import ExpertRouteCache, ExpertTap, cover_summary, expert_hessians, load_loop_etap_chunk, shrink_alpha
 from fitq.format.hadamard import RHT, Rotations, hadamard_matrix, rotate_hessian, rotate_weight, unrotate_weight
@@ -98,6 +99,7 @@ class LayerCtx:
     settings: object = None         # fitq.convert.settings.ModelSettings of the model (linear roles, shared-expert inputs)
     map_expert_parts: bool = False
     expert_names: object = None    # writer namespace when routed parts can be packed before commit
+    work: object = None            # the converter's work directory (expert_fired keeps its counts there)
 
     def __post_init__(self):
         if self.onesided is None:
@@ -1729,17 +1731,19 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 if qi >= len(queue) and not deferred:
                     call_cache.clear()
                 eres = tap.result()
+            fired_st = tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, tap_ids)
+            del tap
             if _GC_EACH_TAP:
                 # card tensors that are only reachable through reference cycles wait for the cyclic collector, which
                 # runs rarely in a long layer: collect once per tap group (frees unreachable objects only)
                 gc.collect()
+            expert_fired.keep(ctx.work, dead_neurons.label(l, kp), ex, tap_ids, fired_st)
             if _MEM_LOG and torch.cuda.is_available():
                 log(f"  mem tap {c0:04d}: allocated {torch.cuda.memory_allocated(dev) / 2 ** 30:.2f} GiB")
             if cached_hall is None:
                 cached_hall = eres["Hall"]
                 if hall_path is not None and prior_etap is None:
                     save_shared_hall(hall_path, cached_hall)
-            del tap
             prof.stop(_ps)
             if two:
                 max_batch_exps = _max_twosided_expert_batch(I, D, dev, ctx.expert_chunk)

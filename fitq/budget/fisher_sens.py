@@ -258,6 +258,11 @@ def score_module_fisher_1bwd(
 
 
 # ---------------------------------------------------------------------------------------------------- layer-streamed production runner
+def _say(m: str) -> None:
+    print(f"[fitq fisher_sens] {m}", flush=True)
+
+
+from fitq.convert import dead_neurons, expert_fired
 from fitq.budget.sens_fast import (
     _det_scatter_add_1d_f64,
     _det_scatter_add_2d_f64,
@@ -783,6 +788,8 @@ def run_fisher_sensitivity(
         {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")} if is_moe else {}
     )
     has_routed_energy = False
+    dead = dead_neurons.Report(_say, quiet=sh_num == 1)   # one run over every row: the lines come at the end
+    fired: dict | None = {}   # layer -> expert_fired.FiredAccum (None: resumed from a checkpoint without flags)
 
     eff_exp_accum = expert_accum_mode
     if eff_exp_accum == "auto":
@@ -991,6 +998,7 @@ def run_fisher_sensitivity(
                             }
                         if isinstance(_ex_ckpt.get("shrink_gated_uids"), list):
                             shrink_gated_uids = {str(x) for x in _ex_ckpt["shrink_gated_uids"]}
+                    fired = expert_fired.resume(_ex_ckpt.get("fired") if isinstance(_ex_ckpt, dict) else None, dead)
                     if hout_acc is not None:
                         hout_acc.restore_from_ckpt(done_rows, _ex_ckpt)
                     if here_idx == 0:
@@ -1170,6 +1178,9 @@ def run_fisher_sensitivity(
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                         from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                         ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe)
+                        m_dead = dead.layer(f"layer {l_i}", ex_mod)
+                        if m_dead is not None and fired is not None:   # scanned now: the layer's first visit in this run
+                            fired[ls] = expert_fired.FiredAccum(*m_dead.shape, ex_mod.gate_up_proj.shape[2], dead=m_dead)
                         layer_offloaded = bool(
                             has_fused_ex and ex_mod is not None and (
                                 bool(getattr(ex_mod, "_offload_experts", False))
@@ -1430,7 +1441,7 @@ def run_fisher_sensitivity(
                                         exp_incoh_dom_acc=exp_incoh_dom_acc, cnt_acc=cnt_acc, e_dn_acc=e_dn_acc,
                                         e_gu_acc=e_gu_acc, w_dn_col_e=w_dn_col_e, a_shrink_by_uid=a_shrink_by_uid,
                                         chunk_size=ex_chk, x_flat_unindexed=True, gu_seed=gu_sd, dn_seed=dn_sd,
-                                        rot_in_max=rot_in_max,
+                                        rot_in_max=rot_in_max, fired_acc=(fired or {}).get(ls),
                                     )
                                     if gu_uid is not None and experts_are_gated:
                                         shrink_gated_uids.add(gu_uid)
@@ -1475,6 +1486,8 @@ def run_fisher_sensitivity(
                         _ckpt_extra["a_shrink_by_uid"] = {k: v.tolist() for k, v in a_shrink_by_uid.items()}
                     if shrink_gated_uids:
                         _ckpt_extra["shrink_gated_uids"] = sorted(shrink_gated_uids)
+                    if fired is not None:   # with the scanned layers: a resume after the last chunk scans none
+                        _ckpt_extra["fired"] = expert_fired.checkpoint(fired, dead)
                     _save_chunk_ckpt(
                         out_path, sh_idx=sh_idx, sh_num=sh_num, signature=ckpt_sig, done_rows=c1,
                         a_unit_by_spec=a_unit_by_spec, a_head_by_spec=a_head_by_spec,
@@ -1543,6 +1556,8 @@ def run_fisher_sensitivity(
             exp_fisher_dom = exp_incoh_dom_acc
 
     out_path.mkdir(parents=True, exist_ok=True)
+    result_name = f"shard_{sh_idx}_of_{sh_num}.json" if sh_num > 1 else "sensitivity.json"
+    expert_fired.finish(out_path / result_name, fired, dead, _say if sh_num == 1 else None)   # before the result
     if sh_num > 1:
         shard_doc: dict[str, Any] = {
             "format": FISHER_SHARD_SCHEMA,
@@ -1600,7 +1615,7 @@ def run_fisher_sensitivity(
             ),
             **({"emit_hout_dir": str(Path(emit_hout).resolve())} if emit_hout is not None else {}),
         }
-        sp_path = out_path / f"shard_{sh_idx}_of_{sh_num}.json"
+        sp_path = out_path / result_name
         atomic_write_json(sp_path, shard_doc, indent=2, sort_keys=True, trailing_newline=True)
         _remove_chunk_ckpt(out_path, sh_idx, sh_num)
         return {
@@ -1639,7 +1654,7 @@ def run_fisher_sensitivity(
         a_shrink_by_uid=a_shrink_by_uid if a_shrink_by_uid else None,
         shrink_gated_uids=shrink_gated_uids if shrink_gated_uids else None,
     )
-    target_p = out_path / "sensitivity.json"
+    target_p = out_path / result_name
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
     _remove_chunk_ckpt(out_path, sh_idx, sh_num)
     return {
@@ -1762,6 +1777,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.merge:
             res = merge_fisher_shards(a.merge, a.out)
+            expert_fired.merge(a.merge, _say)
             doc = res["document"]
             if a.emit_hout:
                 from fitq.budget.fisher_hout import merge_fisher_hout_shards

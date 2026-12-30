@@ -18,6 +18,7 @@ from fitq.convert.capture import (
     load_loop_etap_chunk,
     shrink_alpha,
 )
+from fitq.convert import dead_neurons, expert_fired
 from fitq.convert.cholesky import precompute_ldlq_cpu_single, should_use_cpu_cholesky
 from fitq.convert.expert_batch import (
     SharedHoutPrep,
@@ -1018,9 +1019,11 @@ def round_experts_multi(
                 if qi == len(tap_plans) - 1:
                     call_cache.clear()
                 eres = tap.result()
+            fired_st = tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, es_tap)
+            del tap
             if cached_hall is None:
                 cached_hall = eres["Hall"]
-            del tap
+            expert_fired.keep(ctx0.work, dead_neurons.label(l, kp), ex, es_tap, fired_st)
             prof.stop(_ps)
 
             chunk_subs_per_out: list[list[dict]] = [[] for _ in range(n_out)]
