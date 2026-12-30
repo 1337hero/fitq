@@ -68,11 +68,12 @@ pip install -e ".[cuda]"
 # Apple Silicon macOS (bit-exact Metal MPS trellis encoder)
 pip install -e ".[mps]"
 
-# Or CPU-only (fitq probe, fitq plan, fitq collect, fitq verify, reader2, spec checks — no PyTorch/GPU required)
+# Or CPU-only (fitq probe, fitq plan, fitq collect, fitq verify, reader2 conformance — no PyTorch/GPU required;
+# check_spec_20.py additionally cross-checks the C99 decoder against FITQ's PyTorch reference)
 pip install -e .
 ```
 
-> **First-run encoder compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA/HIP trellis encoder kernels via `nvcc`/`hipcc` + `ninja` (or Metal shaders on macOS) and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
+> **First-run encoder compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA/HIP trellis encoder kernels via `nvcc`/`hipcc` + `ninja` (or Metal shaders on macOS) and caches them in `~/.cache/fitq/torch_ext` (typically ~3–5 minutes in parallel on multi-core hosts, or ~8–10 minutes sequentially with `--jobs 1`; instant on subsequent runs).
 
 > **Hybrid linear attention** uses built-in Triton kernels for supported gated delta rule and causal convolution operations.
 > Linux CUDA wheels of PyTorch normally include Triton. Without it, FITQ uses PyTorch reference operations, which can require more memory.

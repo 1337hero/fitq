@@ -157,8 +157,8 @@ For full walkthroughs, hardware sizing tables, multi-machine sensitivity shardin
 | Path | Layer | Description |
 |---|---|---|
 | [`FORMAT.md`](FORMAT.md) | Format | Normative FITQ 2.0 specification (`version = 2`, sharded `safetensors`, 15-code `fq` ladder, block-128 `A8`) |
-| [`check_spec_20.py`](check_spec_20.py) | Format | Standalone C99 reference decoder & container v2 conformance checker (`--plant-fault` RED control) |
-| [`reader2/`](reader2/) & [`vectors_v2/`](vectors_v2/) | Format | Independent Python + NumPy reference reader and binary conformance checkpoints (single, sharded & `256×512` E2E) |
+| [`check_spec_20.py`](check_spec_20.py) | Format | Independent C99 reference decoder & container v2 checker cross-checked against PyTorch (`--plant-fault` RED control) |
+| [`reader2/`](reader2/) & [`vectors_v2/`](vectors_v2/) | Format | Zero-PyTorch Python + NumPy independent reference reader and binary conformance checkpoints (single, sharded & `256×512` E2E) |
 | [`fitq/`](fitq/) | Quantizer | Apache-2.0 converter, CUDA/ROCm/Metal encoders, Fisher + `H_out` allocator, session collector, `+0 B` healer, verifier, evaluator & 31 model profiles |
 | [`SKILL.md`](SKILL.md) | Quantizer | Official AI coding-agent skill for end-to-end guided quantization & active monitoring |
 | [`docs/CONVERTING.md`](docs/CONVERTING.md) | Quantizer | Complete user guide: walkthroughs, personalization, custom calibration, `fitq eval`, flags & troubleshooting |

@@ -1089,6 +1089,19 @@ def encode_tables(
     return unique_leaf
 
 
+def _default_write_procs(ncores: int, avail_ram_bytes: int) -> tuple[int, int]:
+    """Choose default WritePool (procs, threads) bounded by both CPU cores and available host RAM.
+
+    Each worker holds PyTorch + shard packing buffers (~4-6 GiB RSS), so capping by available RAM
+    (reserving 6 GiB for the parent/OS and 8 GiB per worker) avoids swap spikes on 16-32 GiB hosts
+    while keeping full 12x2 parallelism on high-RAM workstations and servers.
+    """
+    avail_gib = max(0.0, float(avail_ram_bytes)) / float(1 << 30)
+    ram_cap = max(1, int((avail_gib - 6.0) // 8.0))
+    procs = min(12, max(1, int(ncores)) // 2, ram_cap)
+    return (procs, 2) if procs > 1 else (1, 1)
+
+
 def assemble_and_write(
     *,
     a,
@@ -1404,13 +1417,13 @@ def assemble_and_write(
             out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes, defer_exact_hash=True,
         )
         t_w = time.time()
-        if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
+        if a.write_procs is None:   # default: up to 12 processes x 2 threads, bounded by cores and available host RAM
             from fitq.convert.runner import available_host_ram_bytes
-            ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-            a.write_procs = min(12, ncores // 2)
-            a.write_procs, a.write_threads = (a.write_procs, 2) if a.write_procs > 1 else (1, 1)
+            ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            avail_b = available_host_ram_bytes()
+            a.write_procs, a.write_threads = _default_write_procs(ncores, avail_b)
             log(f"write pool default: {a.write_procs} processes x {a.write_threads} threads on {ncores} cores "
-                f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
+                f"({avail_b / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
         try:
             if journaled:

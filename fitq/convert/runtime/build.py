@@ -454,6 +454,10 @@ def prebuild_missing(
         env["CUDA_VISIBLE_DEVICES"] = ""
         if is_hip():
             env["FITQ_ROCM_ARCH"] = rocm_arch()
+        else:
+            # PyTorch 2.6 cpp_extension queries visible GPUs when TORCH_CUDA_ARCH_LIST is unset
+            # and can raise IndexError under CUDA_VISIBLE_DEVICES=""; pin the exact target arch.
+            env["TORCH_CUDA_ARCH_LIST"] = f"{target_arch[0]}.{target_arch[1]}"
         res = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "").strip()[-400:]
@@ -580,12 +584,19 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
                         # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
                         existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
                         os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
+                prev_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
+                pinned_arch_list = (not is_hip()) and (not prev_arch_list) and (not torch.cuda.is_available())
+                if pinned_arch_list:
+                    os.environ["TORCH_CUDA_ARCH_LIST"] = f"{arch[0]}.{arch[1]}"
                 try:
                     ext = cpp_extension.load(name=mod, sources=[str(HERE / src)], extra_cflags=host, extra_cuda_cflags=cuda,
                                              build_directory=str(build), verbose=False)
                 except Exception as e:
                     raise RuntimeError(f"CUDA extension {name} ({src}, sm_{arch[0]}{arch[1]}) failed to build or load in {build}: "
                                        f"{e}") from e
+                finally:
+                    if pinned_arch_list:
+                        os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
                 tmp_st = st.with_name(st.name + f".{os.getpid()}.tmp")
                 tmp_st.write_text(json.dumps(stamp()) + "\n")
                 os.replace(tmp_st, st)

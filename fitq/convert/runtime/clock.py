@@ -94,7 +94,14 @@ def _power_cap_w(device) -> float | None:
     if getattr(torch.version, "hip", None):
         return None
     p = torch.cuda.get_device_properties(torch.device(device))
-    bus = f"{p.pci_domain_id:08x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0".upper()
+    bus_id = getattr(p, "pci_bus_id", None)
+    dev_id = getattr(p, "pci_device_id", None)
+    if bus_id is None or dev_id is None:
+        return None
+    dom_id = getattr(p, "pci_domain_id", 0)
+    if dom_id is None:
+        dom_id = 0
+    bus = f"{int(dom_id):08x}:{int(bus_id):02x}:{int(dev_id):02x}.0".upper()
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,power.limit", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, check=True).stdout

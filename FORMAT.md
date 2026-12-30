@@ -211,7 +211,7 @@ FITQ 2.0 ALWAYS writes standard Hugging Face `safetensors` files + `model.safete
 
 ## 8. Conformance Verification (`check_spec_20.py` & `reader2`)
 
-An independent C99 reference decoder (`-std=c99 -O2 -Wall -Wextra -Werror`) and container v2 verifier live in [`check_spec_20.py`](check_spec_20.py), alongside the standalone Python + NumPy independent reference reader in [`reader2/`](reader2/README.md) and compact binary conformance vectors in [`vectors_v2/`](vectors_v2/README.md):
+An independent C99 reference decoder (`-std=c99 -O2 -Wall -Wextra -Werror`) and container v2 verifier live in [`check_spec_20.py`](check_spec_20.py) (cross-checked against FITQ's Python/PyTorch reference), alongside the standalone zero-PyTorch Python + NumPy independent reference reader in [`reader2/`](reader2/README.md) and compact binary conformance vectors in [`vectors_v2/`](vectors_v2/README.md):
 
 ```bash
 # Verify all 19 deterministic vectors (15 full tiles + 4 short rings), pad-bit & V=16 refusals,
