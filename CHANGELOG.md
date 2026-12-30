@@ -2,6 +2,38 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.5] — 2026-12-31
+
+> **Binary format unchanged:** Every checkpoint created by `2.0.5` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
+
+### New Models & Quantizer Features
+- **`NemoChonk-Nano-95B` support (PR `#180`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Adds score-space MoE routing (`router_bias_space="score"`), unbounded GDP decay, MTP shortcut MoE routing, and optional `.qscale_weight` companion handling with fail-closed validation.
+- **`Nanbeige4.3-3B` looped-dense family plugin (PR `#136`, thanks [`@delirious6423`](https://github.com/delirious6423)):**
+  - Adds the `nanbeige43_3b` looped-dense model profile and family adapter (`32` total built-in profiles).
+- **Independent MTP routed-expert quantization & strict `--drafter` validation (PRs `#171`, `#172`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Adds `--drafter-experts` / `--mtp-experts` for sizing MTP routed experts independently of the trunk and refuses `--drafter` values a model cannot apply while sizing the exact written bytes.
+- **Dead-neuron & never-fired expert diagnostics (PR `#127`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Reports routed-expert intermediate neurons that are dead by weight norm or never fired on calibration rows.
+- **Multi-host sharded multi-suite evaluation (PR `#165`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - Adds `--shard K/M --shard-dir DIR` to distribute `fitq eval` suites across multiple machines and merge exact pooled metrics.
+
+### GPU Backends, Consumer GPUs & `fitq plan` Calibration
+- **Volta (`sm_70`) CUDA & ROCm 7.2 / RDNA `dot4` support (PRs `#155`, `#156`, `#157`, thanks [`@danexpo`](https://github.com/danexpo)):**
+  - Enables CUDA `sm_70` encoder builds (`#155`), fixes ROCm 7.2 / Clang 22 hipify extension builds (`#156`), and uses hardware RDNA `dot4` intrinsics in `fitq2_dp4a_s8` (`#157`).
+- **Apple Silicon `--device mps` CPU conversion maths & macOS Metal CI (PRs `#148`, `#175`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)):**
+  - Runs conversion maths on the CPU under `--device mps` while keeping Metal trellis encoding active (`#148`), and adds a macOS Metal smoke workflow in GitHub Actions (`#175`).
+- **PyTorch 2.6 compatibility & 16–32 GiB consumer-host fixes:**
+  - Guards optional PCI attributes in `_power_cap_w()` to prevent PyTorch 2.6 `AttributeError`, pins `TORCH_CUDA_ARCH_LIST` during headless parallel CUDA extension prebuilds (`CUDA_VISIBLE_DEVICES=""`) to prevent PyTorch 2.6 `IndexError`, bounds default `WritePool` workers by available host RAM to avoid swap spikes on 16–32 GiB machines, and clarifies zero-PyTorch `reader2/` vs PyTorch-cross-checked `check_spec_20.py` and first-run CUDA compile times in docs.
+- **Calibrated dense `fitq plan` VRAM, scratch disk, and conversion ETA:**
+  - Computes `hout --segment auto` from probed free GPU VRAM (without importing PyTorch) so `fitq plan` reports realistic auto-segment peak VRAM alongside minimum `--segment 1` VRAM, sizes standalone `hout` activation scratch by `ceil(layers / segment) + 3` and `128` rows under dense `--fast-conversion`, and recalibrates dense conversion ETAs for both `1/2`-FP64 datacenter and `1/64`-FP64 consumer GPUs.
+
+### Memory, Ingest, Healing & Correctness
+- **Unified-memory guards & Phase 3 page-cache eviction (PRs `#163`, `#164`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - Adds UMA startup and `Active(file)` guards, separates `--capture-spill` disk/RAM budgets, deduplicates clamp logs (`#163`), and evicts Phase 3 artifact page cache via `POSIX_FADV_DONTNEED` (`#164`).
+- **Heal expert-gate parity, batched ingest & paired eval checks:**
+  - Runs the expert gate of NemoChonk, Kimi K3, and ERNIE 5.5 during healing (PR `#158`, thanks [`@tpurtell`](https://github.com/tpurtell)), tokenizes assistant-span prefixes in bounded batches during ingest (PR `#176`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)), verifies scored positions in paired eval reports (PR `#154`, thanks [`@loaff123`](https://github.com/loaff123)), and fixes CPU-only CI/test regressions (PR `#177`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)).
+
 ## [2.0.4] — 2026-12-30
 
 > **Binary format unchanged:** Every checkpoint created by `2.0.4` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
