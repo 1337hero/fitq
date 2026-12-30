@@ -395,6 +395,10 @@ def build_automap_kwargs(
     per_expert: bool | None = None,
     n_gpus: int | None = None,
     fused_hout: bool | None = None,
+    fast_conversion: bool | None = None,
+    calib_rows: int | None = None,
+    gpu_free_vram_bytes: int | None = None,
+    unified_memory: bool | None = None,
 ) -> dict[str, Any]:
     """Build canonical keyword arguments for ``automap.generate(...)`` from normalized targeting ``opts``."""
     kw: dict[str, Any] = {
@@ -433,4 +437,16 @@ def build_automap_kwargs(
     eff_fused = fused_hout if fused_hout is not None else opts.get("fused_hout")
     if eff_fused is not None:
         kw["fused_hout"] = bool(eff_fused)
+    eff_fast = fast_conversion if fast_conversion is not None else opts.get("fast_conversion")
+    if eff_fast:
+        kw["fast_conversion"] = True
+    eff_calib_rows = calib_rows if calib_rows is not None else opts.get("calib_rows")
+    if eff_calib_rows is not None:
+        kw["calib_rows"] = int(eff_calib_rows)
+    eff_free_vram = gpu_free_vram_bytes if gpu_free_vram_bytes is not None else opts.get("gpu_free_vram_bytes")
+    if eff_free_vram is not None and int(eff_free_vram) > 0:
+        kw["gpu_free_vram_bytes"] = int(eff_free_vram)
+    eff_unified = unified_memory if unified_memory is not None else opts.get("unified_memory")
+    if eff_unified:
+        kw["unified_memory"] = True
     return kw

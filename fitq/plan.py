@@ -102,26 +102,55 @@ def add_targeting_arguments(
                        help=H("Restrict or pin widths per role (e.g. core=6,experts=4 or experts=fq3,fq4)"))
 
 
-def _resolve_plan_n_gpus(gpus_spec: str | None) -> int:
-    """Resolve planned GPU count without importing torch or allocating VRAM."""
+def _resolve_plan_hw(
+    gpus_spec: str | None,
+    device_spec: str | None = None,
+) -> tuple[int, int | None, bool]:
+    """Resolve planned ``(n_gpus, min_gpu_free_vram_bytes, unified_memory)`` without importing torch."""
+    dev_lo = str(device_spec or "").strip().lower()
+    if dev_lo == "cpu":
+        return 1, None, False
     raw = str(gpus_spec or "auto").strip()
+    sel_ids: list[str] | None = None
     if raw and raw.lower() != "auto":
-        parts = [p.strip() for p in raw.split(",") if p.strip()]
-        return max(1, len(parts))
-    for env_k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
-        if env_k in os.environ:
-            ev = os.environ[env_k].strip()
-            if not ev or ev in ("-1", "none", "NoDevFiles"):
-                return 1
-            parts = [p.strip() for p in ev.split(",") if p.strip()]
-            return max(1, len(parts))
+        sel_ids = [p.strip() for p in raw.split(",") if p.strip()]
+    else:
+        for env_k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+            if env_k in os.environ:
+                ev = os.environ[env_k].strip()
+                if not ev or ev in ("-1", "none", "NoDevFiles"):
+                    return 1, None, False
+                sel_ids = [p.strip() for p in ev.split(",") if p.strip()]
+                break
     try:
         from fitq.probe import probe_hardware
 
         hw = probe_hardware(target_path=".")
-        return max(1, len(hw.get("gpus") or ()))
     except Exception:
-        return 1
+        return max(1, len(sel_ids) if sel_ids else 1), None, False
+    gpus = hw.get("gpus") or []
+    is_unified = bool(hw.get("unified_memory"))
+    if sel_ids:
+        by_id = {str(g.get("id")): g for g in gpus}
+        chosen = [by_id[gid] for gid in sel_ids if gid in by_id] or gpus[: len(sel_ids)]
+        n_gpus = max(1, len(sel_ids))
+    else:
+        chosen = list(gpus)
+        n_gpus = max(1, len(chosen))
+    free_vals: list[float] = []
+    for g in chosen:
+        v = g.get("vram_free_gib")
+        if not isinstance(v, (int, float)) or v <= 0:
+            v = g.get("vram_total_gib")
+        if isinstance(v, (int, float)) and v > 0:
+            free_vals.append(float(v))
+    free_b = int(min(free_vals) * float(mem.GIB)) if (free_vals and not is_unified) else None
+    return n_gpus, free_b, is_unified
+
+
+def _resolve_plan_n_gpus(gpus_spec: str | None) -> int:
+    """Resolve planned GPU count without importing torch or allocating VRAM."""
+    return _resolve_plan_hw(gpus_spec)[0]
 
 
 def parse_targeting_options(a: argparse.Namespace) -> dict:
@@ -160,6 +189,10 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
     table_mode = normalize_table_mode(getattr(a, "table", None))
 
+    n_gpus_hw, free_vram_b, is_unified_hw = _resolve_plan_hw(
+        getattr(a, "gpus", None), getattr(a, "device", None),
+    )
+    raw_calib_rows = getattr(a, "calib_rows", None)
     return {
         "target_gb": target_gb_val,
         "bpw": a.bpw,
@@ -183,7 +216,10 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "fmt": DEFAULT_FORMAT,
         "fast_conversion": bool(getattr(a, "fast_conversion", False)),
         "heal": bool(getattr(a, "heal", False)),
-        "n_gpus": _resolve_plan_n_gpus(getattr(a, "gpus", None)),
+        "n_gpus": n_gpus_hw,
+        **({"calib_rows": int(raw_calib_rows)} if raw_calib_rows is not None else {}),
+        **({"gpu_free_vram_bytes": free_vram_b} if free_vram_b is not None else {}),
+        **({"unified_memory": True} if is_unified_hw else {}),
         "model_settings": a.model_settings,
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }
@@ -334,6 +370,12 @@ def format_plan_table(plan: dict) -> str:
         if ce.get("estimated_scratch_ratio_orig")
         else ""
     )
+    est_seg = int(ce.get("estimated_hout_segment") or 1)
+    min_vram = ce.get("min_gpu_vram_gib")
+    if est_seg > 1 and isinstance(min_vram, (int, float)) and float(min_vram) < float(ce["estimated_gpu_vram_gib"]):
+        vram_detail = f"(auto row-chunk={ce['recommended_row_chunk']}, segment={est_seg}; min ~{float(min_vram):.1f} GiB with --segment 1)"
+    else:
+        vram_detail = f"(auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})"
     res_lines = (
         [
             f"  {'  Unified RAM (shared):':30s} ~{ce['estimated_unified_ram_gib']:.1f} GiB  "
@@ -342,7 +384,7 @@ def format_plan_table(plan: dict) -> str:
         if ce.get("unified_memory") and ce.get("estimated_unified_ram_gib") is not None
         else [
             f"  {'  Host RAM:':30s} ~{ce['estimated_host_ram_gib']:.1f} GiB",
-            f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  (auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
+            f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  {vram_detail}",
         ]
     )
     lines.extend([

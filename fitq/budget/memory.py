@@ -452,6 +452,8 @@ def estimate_conversion_resources(
     shared_hout_reduce: bool = True,
     unified_memory: bool = False,
     fused_hout: bool = False,
+    hout_segment: int | None = None,
+    gpu_free_vram_bytes: int | None = None,
 ) -> dict:
     """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB)."""
     eff_calib_rows = int(calib_rows) if calib_rows is not None else 256
@@ -469,21 +471,6 @@ def estimate_conversion_resources(
     # Non-history adapters write the entire carry at each layer boundary.
     eff_hidden = base_hidden * (eff_hc if uses_history else max(eff_hc, eff_carry))
     n_gpus_i = max(1, int(n_gpus))
-
-    layer_bf16_gib = (max_layer_params * 2.0) / float(GIB)
-    hess_gib = (max_linear_dim * max_linear_dim * 8.0 * 3.0) / float(GIB)
-    act_gib = (calib_bs * seq_len * eff_hidden * 16.0 * 2.0) / float(GIB)
-    cuda_base_gib = 1.5
-    peak_gpu_vram_gib = cuda_base_gib + layer_bf16_gib * 2.2 + hess_gib + act_gib
-
-    hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * 2.0) / float(GIB)
-    loop_sens_extra = 2.0 if is_looped else 0.0
-    host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
-    # Single shared budget on unified-memory SoCs (GB10 / Apple Silicon): do not double-count base + layer weights
-    unified_ram_gib = (
-        3.0 + layer_bf16_gib * 2.2 + hess_gib + act_gib
-        + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
-    )
 
     if orig_model_bytes is not None and float(orig_model_bytes) > 0.0:
         orig_model_gb = float(orig_model_bytes) / float(GB)
@@ -505,6 +492,47 @@ def estimate_conversion_resources(
         hout_matrix_gb = (float(max(1, int(n_layers))) * float(per_layer_triu_b)) / float(GB)
 
     eff_fused_hout = bool(fused_hout and not is_looped)
+    # Stored H_out matrices are upper triangles (D*(D+1)/2 FP32); on-GPU accumulators hold full D*D FP32.
+    per_layer_hout_acc_bytes = (hout_matrix_gb * float(GB) / float(max(1, int(n_layers)))) * 2.0
+    per_layer_hout_acc_gib = per_layer_hout_acc_bytes / float(GIB)
+
+    if uses_history or is_looped or eff_fused_hout:
+        eff_seg = 1
+    elif hout_segment is not None:
+        eff_seg = max(1, min(max(1, int(n_layers)), int(hout_segment)))
+    elif gpu_free_vram_bytes is not None and int(gpu_free_vram_bytes) > 0:
+        eff_seg = estimate_hout_segment_from_vram(
+            max(1, int(n_layers)),
+            int(gpu_free_vram_bytes),
+            max(1, int(max_layer_params) * 2),
+            hout_acc_bytes=int(round(per_layer_hout_acc_bytes)),
+            max_gram_dim=int(max_linear_dim),
+        )
+    else:
+        eff_seg = 1
+
+    layer_bf16_gib = (max_layer_params * 2.0) / float(GIB)
+    hess_gib = (max_linear_dim * max_linear_dim * 8.0 * 3.0) / float(GIB)
+    act_gib = (calib_bs * seq_len * eff_hidden * 16.0 * 2.0) / float(GIB)
+    cuda_base_gib = 1.5
+    layer_work_gib = max(layer_bf16_gib * 2.2, layer_bf16_gib * 1.25 + per_layer_hout_acc_gib * 1.10)
+    min_gpu_vram_gib = cuda_base_gib + layer_work_gib + hess_gib + act_gib
+    if eff_seg > 1 and not eff_fused_hout:
+        per_layer_seg_gib = max(layer_bf16_gib * 2.5, layer_bf16_gib * 1.25 + per_layer_hout_acc_gib)
+        seg_hout_vram_gib = cuda_base_gib + float(eff_seg) * per_layer_seg_gib + act_gib
+        peak_gpu_vram_gib = max(min_gpu_vram_gib, seg_hout_vram_gib)
+    else:
+        peak_gpu_vram_gib = min_gpu_vram_gib
+
+    hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * 2.0) / float(GIB)
+    loop_sens_extra = 2.0 if is_looped else 0.0
+    host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    # Single shared budget on unified-memory SoCs (GB10 / Apple Silicon): do not double-count base + layer weights
+    unified_ram_gib = (
+        max(peak_gpu_vram_gib, 3.0 + layer_work_gib + hess_gib + act_gib)
+        + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    )
+
     use_shared_reduce = bool(n_gpus_i > 1 and shared_hout_reduce and not is_looped)
     if eff_fused_hout:
         # Fused 1-bwd sensitivity + H_out accumulates output gradients per-layer without an all-layer activation spool
@@ -512,7 +540,8 @@ def estimate_conversion_resources(
     elif uses_history:
         hout_act_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
     else:
-        hout_act_gb = ((eff_apps + 3) * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
+        n_act_files = math.ceil(eff_apps / eff_seg) + 3
+        hout_act_gb = (n_act_files * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
     if use_shared_reduce:
         per_layer_hout_gb = hout_matrix_gb / float(max(1, int(n_layers)))
         hout_peak_gb = hout_matrix_gb + float(1 + 2 * n_gpus_i) * per_layer_hout_gb + hout_act_gb
@@ -535,6 +564,8 @@ def estimate_conversion_resources(
     return {
         "estimated_host_ram_gib": round(host_ram_gib, 1),
         "estimated_gpu_vram_gib": round(peak_gpu_vram_gib, 1),
+        "min_gpu_vram_gib": round(min_gpu_vram_gib, 1),
+        "estimated_hout_segment": int(eff_seg),
         "estimated_unified_ram_gib": round(unified_ram_gib, 1),
         **({"unified_memory": True} if unified_memory else {}),
         "estimated_scratch_disk_gb": round(scratch_disk_gb, 1),
@@ -546,7 +577,7 @@ def estimate_conversion_resources(
         "shared_hout_reduce": use_shared_reduce,
         **({"fused_hout": True} if eff_fused_hout else {}),
         "recommended_row_chunk": "off" if is_looped else "auto",
-        "recommended_segment": "1" if (uses_history or peak_gpu_vram_gib >= 16.0) else "auto",
+        "recommended_segment": "1" if (uses_history or min_gpu_vram_gib >= 16.0) else "auto",
         "basis": "calculated",
     }
 

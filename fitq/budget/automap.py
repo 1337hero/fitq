@@ -978,6 +978,10 @@ def generate(
     _return_floor_widths: bool = False,
     n_gpus: int = 1,
     fused_hout: bool | None = None,
+    fast_conversion: bool = False,
+    calib_rows: int | None = None,
+    gpu_free_vram_bytes: int | None = None,
+    unified_memory: bool = False,
 ) -> dict:
     """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only."""
     if (
@@ -1705,15 +1709,23 @@ def generate(
 
     is_looped_am = bool(info.get("n_apps") is not None and int(info["n_apps"]) > int(info["n_layers"]))
     eff_fused_hout = (bool(is_moe) and not is_looped_am) if fused_hout is None else bool(fused_hout and not is_looped_am)
+    eff_calib_rows = (
+        int(calib_rows)
+        if calib_rows is not None
+        else (128 if (not is_moe and fast_conversion) else 256)
+    )
     conv_est = mem.estimate_conversion_resources(
         n_layers=info["n_layers"], hidden_size=info["hidden_size"], max_layer_params=info["max_layer_params"],
         max_linear_dim=info["max_linear_dim"], is_moe=is_moe, total_params=total_params,
+        calib_rows=eff_calib_rows,
         n_apps=info.get("n_apps"), hc_mult=int(info.get("hc_mult") or 1), carry_mult=info.get("carry_mult"),
         has_history=bool(info.get("has_history", False)),
         hout_dense_matrix_bytes=info.get("hout_dense_matrix_bytes"),
         orig_model_bytes=info.get("orig_model_bytes"),
         n_gpus=max(1, int(n_gpus)),
+        unified_memory=bool(unified_memory),
         fused_hout=eff_fused_hout,
+        gpu_free_vram_bytes=gpu_free_vram_bytes,
     )
 
     code_shares = {

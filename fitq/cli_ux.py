@@ -95,8 +95,10 @@ def estimate_convert_eta_seconds(
     # and capture/IPC overhead relative to low-expert MoEs or dense models.
     exp_mult = (1.0 + 0.70 * math.log2(float(n_exp) / 16.0)) if high_expert_moe else 1.0
     # Base single-card 1/2-FP64 datacenter GPU seconds for full sensitivity reference (starts=1 on FITQ 2.0)
+    # Dense models are calibrated against measured 2-sided H_out + large-matrix FP64 Cholesky + trellis encode
+    # (~87 min on 1x 1/2-FP64 GPU for 27B default; ~40 min on 1x 1/64-FP64 consumer GPU for 8B --fast-conversion).
     _ = fitq_fmt
-    base_1gpu_s = (params_b * 160.0 * exp_mult) if is_moe else (params_b * 85.0)
+    base_1gpu_s = (params_b * 160.0 * exp_mult) if is_moe else (params_b * 340.0)
 
     p_info = probe_info or {}
     backend = str(p_info.get("backend") or "cuda")
@@ -108,14 +110,14 @@ def estimate_convert_eta_seconds(
     elif backend == "rocm":
         hw_mult = 1.30
     elif fp64_tier == "1/64":
-        hw_mult = 1.35 if is_moe else 1.60
+        hw_mult = 1.35 if is_moe else 2.25
     elif fp64_tier == "mixed":
         gpus_info = p_info.get("gpus") or ()
         has_low_fp64 = (not gpus_info) or any(
             bool(g.get("is_low_fp64")) or str(g.get("fp64_tier") or "") == "1/64"
             for g in gpus_info
         )
-        hw_mult = (1.35 if is_moe else 1.60) if has_low_fp64 else 1.20
+        hw_mult = (1.35 if is_moe else 2.25) if has_low_fp64 else 1.20
     else:
         hw_mult = 1.0
 
@@ -128,13 +130,13 @@ def estimate_convert_eta_seconds(
         # Stage breakdown (Fisher sensitivity + 2-sided H_out + trellis convert):
         #   - MoE default             : fused 256x4 Fisher+H_out + full 1x beams (no separate H_out pass)
         #   - MoE --fast-conversion   : fused 128x2 Fisher+H_out + full 1x beams
-        #   - Dense --fast-conversion : 2-sided H_out kept + half-width fast beams (~0.55x convert)
+        #   - Dense --fast-conversion : 128-row 2-sided H_out + half-width fast beams
         if high_expert_moe:
             sens_s, hout_s, conv_s = (0.04, 0.0, 0.37) if is_fast else (0.12, 0.0, 0.37)
         elif is_moe:
             sens_s, hout_s, conv_s = (0.03, 0.0, 0.25) if is_fast else (0.10, 0.0, 0.25)
         else:
-            sens_s, hout_s, conv_s = (0.0, 0.15, 0.22) if is_fast else (0.0, 0.15, 0.40)
+            sens_s, hout_s, conv_s = (0.0, 0.10, 0.28) if is_fast else (0.0, 0.16, 0.42)
         p_mult = sens_s + hout_s + conv_s * st_mult
         return max(15.0, base_1gpu_s * hw_mult * gpu_scale * p_mult)
 
