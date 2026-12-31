@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -118,6 +119,20 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--work", default=None, help=H("Scratch directory for splits and teacher cache"))
     g_adv.add_argument("--rollback-out", default=None, help=H("Save original scales to a reversible safetensors sidecar before patching"))
     g_adv.add_argument("--seed", type=int, default=123, help=H("Random seed (default: 123)"))
+    g_adv.add_argument("--rank", type=int, default=0, help=H("Multi-host TCP DP rank in [0, world-size) (default: 0)"))
+    g_adv.add_argument(
+        "--world-size",
+        type=int,
+        default=1,
+        help=H(
+            "Multi-host TCP DP world size (default: 1 = single host; in --weight-mode stream, "
+            "FITQ_HEAL_LAYER_SYNC=1 targets shared NFS page cache, while FITQ_HEAL_LAYER_SYNC=0 avoids straggler barriers on local NVMe)"
+        ),
+    )
+    g_adv.add_argument("--master-addr", default=None, help=H("Master host IP/hostname workers connect to in multi-host TCP DP (required when --world-size > 1)"))
+    g_adv.add_argument("--bind-addr", default=None, help=H("Bind IP for rank 0 TCP listener in multi-host TCP DP (default: 0.0.0.0)"))
+    g_adv.add_argument("--master-port", type=int, default=29500, help=H("Master TCP port for multi-host TCP DP (default: 29500)"))
+    g_adv.add_argument("--connect-timeout", type=float, default=300.0, help=H("Seconds to wait for TCP peers during multi-host handshake (default: 300)"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     p.add_argument("--controls", action="store_true", help=argparse.SUPPRESS)
     return p
@@ -183,7 +198,25 @@ def main(argv: list[str] | None = None) -> int:
     if a.out is not None and a.in_place:
         print("fitq heal: pass either --out DIR or --in-place, not both", file=sys.stderr)
         return 2
-    if a.out is None and not a.in_place and not a.dry_run:
+    ws = int(a.world_size)
+    rank = int(a.rank)
+    if ws < 1:
+        print(f"fitq heal: --world-size must be >= 1, got {ws}", file=sys.stderr)
+        return 2
+    if not (0 <= rank < ws):
+        print(f"fitq heal: --rank {rank} out of range for --world-size {ws}", file=sys.stderr)
+        return 2
+    if ws > 1:
+        if not a.master_addr:
+            print("fitq heal: --master-addr is required when --world-size > 1", file=sys.stderr)
+            return 2
+        if not (1 <= int(a.master_port) <= 65535):
+            print(f"fitq heal: invalid --master-port {a.master_port}", file=sys.stderr)
+            return 2
+        if not (math.isfinite(float(a.connect_timeout)) and float(a.connect_timeout) > 0.0):
+            print(f"fitq heal: --connect-timeout must be finite and > 0, got {a.connect_timeout}", file=sys.stderr)
+            return 2
+    if a.out is None and not a.in_place and not a.dry_run and rank == 0:
         a.out = str(Path(a.quant).with_name(Path(a.quant).name + "-healed"))
 
     if a.personalize:
@@ -206,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
         gpus = _resolve_gpus(a.gpus, a.device)
     except ValueError as exc:
         print(f"fitq heal: {exc}", file=sys.stderr)
+        return 2
+    if ws > 1 and len(gpus) > 1:
+        print("fitq heal: multi-host TCP DP (--world-size > 1) runs 1 local device per rank; pass --device or a single --gpus ID", file=sys.stderr)
         return 2
 
     alpha_cands: tuple[float, ...] | None = None
@@ -251,6 +287,16 @@ def main(argv: list[str] | None = None) -> int:
             **({"calib": str(a.text)} if a.text else {}),
             **({"guard_text": str(a.guard_text)} if a.guard_text else {}),
             **({"rollback_out": str(dry_rollback)} if dry_rollback else {}),
+            **(
+                {
+                    "rank": rank,
+                    "world_size": ws,
+                    "master_addr": str(a.master_addr),
+                    "bind_addr": str(a.bind_addr or "0.0.0.0"),
+                    "master_port": int(a.master_port),
+                }
+                if ws > 1 else {}
+            ),
         }
         print(json.dumps(plan, indent=2))
         return 0
@@ -305,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     rb_final: Path | None = None
     rb_info: dict[str, Any] | None = None
     try:
-        if a.rollback_out:
+        if a.rollback_out and rank == 0:
             from fitq.heal.patcher import save_srow_rollback_sidecar
 
             rb_final = Path(a.rollback_out)
@@ -327,20 +373,43 @@ def main(argv: list[str] | None = None) -> int:
                     f"({rb_info['tensor_count']} tensors, {rb_info['sidecar_bytes'] / (1024 * 1024):.1f} MiB)",
                     flush=True,
                 )
-        res = heal_checkpoint(
-            orig_dir,
-            a.quant,
-            out_dir=a.out,
-            in_place=bool(a.in_place),
-            text_path=a.text,
-            val_path=a.val_data,
-            guard_text_path=a.guard_text,
-            teacher_cache_path=a.teacher_cache,
-            work_dir=a.work,
-            gpus=gpus if len(gpus) > 1 else None,
-            device=_single_gpu_device(gpus, a.device),
-            cfg=cfg,
-        )
+        if ws > 1:
+            from fitq.heal.multi_host import heal_checkpoint_multi_host
+
+            res = heal_checkpoint_multi_host(
+                orig_dir,
+                a.quant,
+                rank=rank,
+                world_size=ws,
+                master_addr=str(a.master_addr),
+                master_port=int(a.master_port),
+                bind_addr=a.bind_addr,
+                out_dir=(a.out if rank == 0 else None),
+                in_place=(bool(a.in_place) if rank == 0 else False),
+                text_path=a.text,
+                val_path=a.val_data,
+                guard_text_path=a.guard_text,
+                teacher_cache_path=a.teacher_cache,
+                work_dir=a.work,
+                device=_single_gpu_device(gpus, a.device),
+                cfg=cfg,
+                connect_timeout_s=float(a.connect_timeout),
+            )
+        else:
+            res = heal_checkpoint(
+                orig_dir,
+                a.quant,
+                out_dir=a.out,
+                in_place=bool(a.in_place),
+                text_path=a.text,
+                val_path=a.val_data,
+                guard_text_path=a.guard_text,
+                teacher_cache_path=a.teacher_cache,
+                work_dir=a.work,
+                gpus=gpus if len(gpus) > 1 else None,
+                device=_single_gpu_device(gpus, a.device),
+                cfg=cfg,
+            )
         if rb_stage is not None and rb_final is not None and rb_info is not None:
             rb_final.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -360,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     doc = res.as_dict()
-    if a.report:
+    if a.report and rank == 0:
         rp = Path(a.report)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
