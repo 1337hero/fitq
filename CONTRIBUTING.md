@@ -17,6 +17,13 @@ Small, focused pull requests get reviewed and merged much faster than large mult
 - **Target `main` cleanly:** Rebase onto the latest `main` with no merge conflicts. PRs are typically squash-merged.
 - **AI-assisted & agent-submitted PRs:** Coding-agent contributions are welcome (including fixes surfaced while using [`SKILL.md`](SKILL.md)), provided the change stays strictly minimal and scoped, every reported test/benchmark command was **actually executed** (never fabricated or extrapolated), and `pytest tests/test_public_hygiene.py` passes with zero leaks (no local home/machine paths, private hostnames, or AI co-author trailers).
 
+### How PRs Are Triaged & Accepted
+To keep `fitq` lean, fast, and maintainable, every PR goes through four checks in order:
+1. **Product fit & guideline triage (first):** Does the change belong in `fitq` (real user value vs. permanent complexity/flag bloat), does it stay within the `<= ~400` non-test line scope (or follow a pre-discussed issue), is CI green, and does it include the required Track 1–4 evidence receipts below? PRs that miss these upfront requirements will be returned or moved to `Draft` before deep code review.
+2. **Line-by-line review:** Fail-closed checks, cross-platform/OS/GPU safety, crash-resume safety, and default-path invariance.
+3. **Real hardware & conformance verification:** Unit/GPU test suites, `check_spec_20.py` (`--plant-fault` RED), `reader2/` golden checks, and architecture/hygiene invariants.
+4. **Empirical outcome check (Track 1 & Track 2):** Performance PRs must show meaningful real stage/end-to-end wall-time wins via paired interleaved A/B timing; quality/algorithm PRs (including new experimental flags) must show clean equal-byte, equal-token wins across multiple real models (KL, macro KL, Top-1, high-confidence flips, and doc win/loss) before landing on `main`.
+
 ---
 
 ## Repository Architecture
