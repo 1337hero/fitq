@@ -134,14 +134,8 @@ def validate_multi_output_flags(a: argparse.Namespace) -> None:
         raise SystemExit("--also-out cannot be combined with --record-to (recording writes no quantized outputs)")
     if getattr(a, "dense_only", False):
         raise SystemExit("--also-out cannot be combined with --dense-only")
-    if getattr(a, "expert_workers", False) or getattr(a, "worker", False):
-        raise SystemExit(
-            "--also-out is not supported with --expert-workers / --worker; run single-process conversion"
-        )
     if int(getattr(a, "pipeline", 0) or 0) > 0:
         raise SystemExit("--also-out requires --pipeline 0")
-    if int(getattr(a, "capture_shards", 1) or 1) > 1:
-        raise SystemExit("--also-out requires --capture-shards 1")
     if getattr(a, "low_disk", False):
         raise SystemExit(
             "--also-out cannot be combined with --low-disk-noresume "
@@ -353,6 +347,12 @@ def resolve_multi_output_plan(
                 sec_a.code = sec_choice.name
                 sec_a.effort = sec_choice.effort
                 sec_role_choice = role_choices(sec_a, sec_choice, st)
+                # Keep PLAIN8_PINNED_ROLES (mixer/ple_proj/indexer) pinned to plain8 on uniform
+                # --also-out specs unless explicitly overridden via --role-code, matching automap
+                # and fisher_hout (which skips H_out capture for these roles).
+                from fitq.budget.rules import PLAIN8_PINNED_ROLES
+                for _pinned_role in PLAIN8_PINNED_ROLES:
+                    sec_role_choice.setdefault(_pinned_role, "plain8")
                 sec_width_choice = {}
                 sec_prot = protect_plan(
                     sec_a, arch, sec_choice, sec_role_choice, mtp_choice, head_choice,
@@ -514,6 +514,10 @@ def quantise_layer_multi(
     log,
     prior_etap=None,
     prior_etap_apps: list[int] | None = None,
+    store=None,
+    hall_path: Path | None = None,
+    n_workers_hint: int = 1,
+    dense_sharded_fn=None,
 ) -> int:
     """Quantize decoder layer ``l`` once for primary + all secondaries and commit atomically."""
     ensure_state_also(state, plan)
@@ -521,6 +525,8 @@ def quantise_layer_multi(
     if all_layer_files_exist(work, plan, l):
         if not a.round_from:
             drop_spill(capd, name)
+            from fitq.convert.dense_io import cleanup_dense_shards
+            cleanup_dense_shards(capd / f"{name}.dshards")
         if hsrc is not None:
             hsrc.note(l, prior_files_read=(state.get("hout") or {}).get("files_read"), allow_pruned=bool(hout_internal))
         state.setdefault("layers", {})[str(l)] = LayerStatus.ASSEMBLED.value
@@ -537,39 +543,48 @@ def quantise_layer_multi(
     pfx = arch.layer_prefix(l)
     ctxs = plan.all_ctxs(primary_ctx)
 
-    dense_outs = round_dense_multi(layer, l, pfx, f"L{l}", hres, hl["dense"], ctxs, log, stats_acc=plan.stats)
-    shared_dn_hout = (
-        shared_down_hout_from_dense(hl["dense"], int(ex.gate_up_proj.shape[2]), st, l)
-        if (ex is not None and isinstance(hl["dense"], dict))
-        else None
-    )
-    hl["dense"] = None
+    try:
+        if ex is None and store is not None and dense_sharded_fn is not None:
+            dense_outs = dense_sharded_fn(layer, l, hres, hl["dense"], ctxs, store, stats_acc=plan.stats)
+        else:
+            dense_outs = round_dense_multi(layer, l, pfx, f"L{l}", hres, hl["dense"], ctxs, log, stats_acc=plan.stats)
+        shared_dn_hout = (
+            shared_down_hout_from_dense(hl["dense"], int(ex.gate_up_proj.shape[2]), st, l)
+            if (ex is not None and isinstance(hl["dense"], dict))
+            else None
+        )
+        hl["dense"] = None
 
-    all_records = [list(r) for r, _, _ in dense_outs]
-    all_stats = [dict(s) for _, s, _ in dense_outs]
-    all_orig = [o for _, _, o in dense_outs]
-    for oi, c_i in enumerate(ctxs):
-        c_i.signs_done.update(r.key for r in all_records[oi] if isinstance(r, SignVector))
+        all_records = [list(r) for r, _, _ in dense_outs]
+        all_stats = [dict(s) for _, s, _ in dense_outs]
+        all_orig = [o for _, _, o in dense_outs]
+        for oi, c_i in enumerate(ctxs):
+            c_i.signs_done.update(r.key for r in all_records[oi] if isinstance(r, SignVector))
 
-    all_o2: list[dict | None] = [None] * len(ctxs)
-    if ex is not None:
-        if layer is not None and hasattr(arch, "maybe_offload_experts_for_rounding"):
-            arch.maybe_offload_experts_for_rounding(layer, l, where=f"layer {l}")
-        try:
-            exp_outs = round_experts_multi(
-                ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctxs, log,
-                tap_chunk=a.tap_chunk, shared_down_hout=shared_dn_hout,
-                prior_etap=prior_etap,
-                prior_etap_sig=(sig if prior_etap is not None else None),
-                prior_etap_apps=prior_etap_apps,
-                stats_acc=plan.stats,
-            )
-        finally:
-            del shared_dn_hout
-        for oi, (r2, s2, o2) in enumerate(exp_outs):
-            all_records[oi] += r2
-            all_stats[oi].update(s2)
-            all_o2[oi] = o2
+        all_o2: list[dict | None] = [None] * len(ctxs)
+        if ex is not None:
+            if layer is not None and hasattr(arch, "maybe_offload_experts_for_rounding"):
+                arch.maybe_offload_experts_for_rounding(layer, l, where=f"layer {l}")
+            try:
+                exp_outs = round_experts_multi(
+                    ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctxs, log,
+                    tap_chunk=a.tap_chunk, chunks=store, shared_down_hout=shared_dn_hout,
+                    prior_etap=prior_etap,
+                    prior_etap_sig=(sig if prior_etap is not None else None),
+                    prior_etap_apps=prior_etap_apps,
+                    hall_path=hall_path,
+                    n_workers_hint=n_workers_hint,
+                    stats_acc=plan.stats,
+                )
+            finally:
+                del shared_dn_hout
+            for oi, (r2, s2, o2) in enumerate(exp_outs):
+                all_records[oi] += r2
+                all_stats[oi].update(s2)
+                all_o2[oi] = o2
+    finally:
+        if store is not None and hasattr(store, "flush"):
+            store.flush()
 
     # Commit EVERY secondary output atomically FIRST; primary L###.pt commits LAST so
     # primary L###.pt never exists before every secondary output's layer file is flushed.
@@ -842,6 +857,8 @@ def wire_quantize_also_out(
         raise error_cls(str(e)) from None
 
     entries: list[dict] = []
+    extra_flags: list[str] = []
+    need_split_groups = False
     for sp in specs:
         if sp.kind == "width_map":
             assert sp.spec_path is not None
@@ -850,14 +867,18 @@ def wire_quantize_also_out(
             except SystemExit as e:
                 raise error_cls(str(e)) from None
             has_split = any(".experts." in k and k.rsplit(".", 1)[-1] in ("gate_up", "down") and k.split(".")[-2].isdigit() for k in groups)
-            if has_split and "--allow-split-groups" not in conv_argv:
-                conv_argv.append("--allow-split-groups")
-            conv_argv += ["--also-out", f"{sp.folder}={sp.spec_path}"]
+            if has_split:
+                need_split_groups = True
+            extra_flags += ["--also-out", f"{sp.folder}={sp.spec_path}"]
             entries.append({"out": str(sp.folder.resolve()), "kind": "width_map", "width_map_sha256": sha})
         else:
             assert sp.uniform_spec is not None
-            conv_argv += ["--also-out", f"{sp.folder}={sp.uniform_spec}"]
+            extra_flags += ["--also-out", f"{sp.folder}={sp.uniform_spec}"]
             entries.append({"out": str(sp.folder.resolve()), "kind": "uniform", "spec": sp.uniform_spec})
+
+    if need_split_groups and "--allow-split-groups" not in conv_argv:
+        conv_argv.append("--allow-split-groups")
+    conv_argv += extra_flags
 
     # Ensure standalone hout captures all dense linears needed by any secondary output (omit primary --width-map filter).
     for stg in stages:
@@ -876,14 +897,32 @@ def wire_quantize_also_out(
                         del sav[wi : wi + 2]
                         sh["argv"] = sav
 
-    # Run convert as single-GPU lead when --also-out is active (sensitivity & hout still use all GPUs).
-    if len(gpus) > 1 and "multi_gpu" in conv_stage:
-        conv_stage["multi_gpu"] = {
-            "mode": "looped_single_gpu",
-            "gpus": [gpus[0]],
-            "all_gpus": list(gpus),
-            "note": "multi-output conversion runs single-GPU lead; H_out and sensitivity use all N GPUs",
-        }
+    # Forward --also-out (and --allow-split-groups) to multi-GPU lead + workers and keep lockstep (--pipeline 0).
+    mg_conv = conv_stage.get("multi_gpu")
+    if len(gpus) > 1 and isinstance(mg_conv, dict):
+        def _patch_mg_argv(av: list[str], *, strip_pipeline: bool) -> list[str]:
+            out_av = list(av)
+            if strip_pipeline:
+                cleaned: list[str] = []
+                i = 0
+                while i < len(out_av):
+                    if out_av[i] == "--pipeline" and i + 1 < len(out_av):
+                        i += 2
+                        continue
+                    cleaned.append(out_av[i])
+                    i += 1
+                out_av = cleaned
+            if need_split_groups and "--allow-split-groups" not in out_av:
+                out_av.append("--allow-split-groups")
+            out_av.extend(extra_flags)
+            return out_av
+
+        if isinstance(mg_conv.get("lead"), dict) and isinstance(mg_conv["lead"].get("argv"), list):
+            mg_conv["lead"]["argv"] = _patch_mg_argv(mg_conv["lead"]["argv"], strip_pipeline=True)
+        if isinstance(mg_conv.get("workers"), list):
+            for w in mg_conv["workers"]:
+                if isinstance(w, dict) and isinstance(w.get("argv"), list):
+                    w["argv"] = _patch_mg_argv(w["argv"], strip_pipeline=True)
     append_quantize_also_verify_stages(stages, entries)
     return entries
 

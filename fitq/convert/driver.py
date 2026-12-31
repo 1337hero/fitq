@@ -42,6 +42,7 @@ from fitq.convert.driver_workers import (
     SharedChunkStore as _BaseSharedChunkStore,
     WorkerCoordinator,
     dense_stage_sharded as _dense_stage_sharded_impl,
+    dense_stage_sharded_multi as _dense_stage_sharded_multi_impl,
     drain_dense_shards_block as _drain_dense_shards_block,
     enc_total as _enc_total_impl,
     load_dense_shard_inputs as _load_dense_shard_inputs,
@@ -829,6 +830,7 @@ def _main(argv=None):
             roots=roots, tdir=tdir, arch=arch, state=state, sig=sig, base=capture_ids, base_vm=capture_vm,
             long_ids=long_ids, long_vm=long_vm, pool=pool, pool_vm=pool_vm, up_on=up_on,
             is_worker=bool(a.worker), sidecar_mode=sidecar_mode, stream_cls=Stream)
+        _streams_resume_ok = [state["next"] == 0]
         if auto_shm_dir is not None and not a.worker:
             from fitq.convert.runtime.ux import register_shm_cleanup_path
             _shm_cleaned = [False]
@@ -841,7 +843,7 @@ def _main(argv=None):
                 _shm_cleaned[0] = True
                 teardown_auto_shm_streams(
                     _d, streams, tdir, state_path=state_p, exit_phases=WORKER_EXIT_PHASES,
-                    persist=(not a.record_to),
+                    persist=(not a.record_to and _streams_resume_ok[0]),
                 )
 
             atexit.register(lambda: _teardown_auto_shm(allow_budget_keep=True))
@@ -852,6 +854,7 @@ def _main(argv=None):
                 need_mtp_stream=need_mtp_stream, need_head_stream=need_head_stream, last_app=last_app,
                 sidecar_store=sidecar_store,
             )
+            _streams_resume_ok[0] = True
             if sidecar_store is not None:
                 sidecar_store.reclaim_dead_sidecars(state["next"], state, keep_work=bool(a.keep_work))
     else:
@@ -1098,6 +1101,13 @@ def _main(argv=None):
             prune_internal_hout_fn=_prune_internal_hout, clock=clock, layers_done_fn=layers_done, log=log,
         )
 
+    def dense_part_multi(layer, l: int, hres: dict, hd, ctxs: list, store, *, stats_acc: dict[str, int] | None = None):
+        pfx = arch.layer_prefix(l)
+        return _dense_stage_sharded_multi_impl(
+            layer, l, pfx, hres, hd or None, ctxs, store,
+            capd=capd, sig=sig, log=log, hsrc=hsrc, n_gpus=_dense_shard_n_gpus(), stats_acc=stats_acc,
+        )
+
     def quantise_layer(l, layer, hres, calls, defer: bool = False, ex=None, *,
                        prior_etap=None, prior_etap_apps: list[int] | None = None,
                        async_commit: bool = False, on_committed=None):
@@ -1105,10 +1115,15 @@ def _main(argv=None):
         or None when defer and expert chunks are still with card workers (finish_layer assembles it later). layer None:
         the dense part and every expert part are saved already (ex: an object with the experts' shape only)."""
         if multi_plan is not None:
+            m_store = (SharedChunkStore(f"L{l:03d}", lead=True, defer=False, part_saver=_part_saver)
+                       if a.expert_workers else None)
             return _mo.quantise_layer_multi(
                 l=l, layer=layer, hres=hres, calls=calls, ex=ex, plan=multi_plan, primary_ctx=ctx, arch=arch, st=st, a=a, work=work, capd=capd,
                 state=state, sig=sig, hsrc=hsrc, hout_internal=bool(hout_internal), file_names_hdr=file_names_hdr, up_on=up_on,
-                commit_primary_fn=_commit_layer, log=log, prior_etap=prior_etap, prior_etap_apps=prior_etap_apps)
+                commit_primary_fn=_commit_layer, log=log, prior_etap=prior_etap, prior_etap_apps=prior_etap_apps,
+                store=m_store, hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None),
+                n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1),
+                dense_sharded_fn=(dense_part_multi if a.expert_workers else None))
         if (work / "layers" / f"L{l:03d}.pt").exists():
             if shared_expert_store is not None:
                 shared_expert_store.unlink_layer(f"L{l:03d}")
@@ -1334,7 +1349,7 @@ def _main(argv=None):
     claim_asked: list[float] = []
 
     dense_cross_pipe = bool(
-        a.expert_workers and not arch.moe
+        a.expert_workers and not arch.moe and multi_plan is None
         and not up_on and not looped and not a.record_to
         and len(todo) >= _dense_shard_n_gpus()
     )
@@ -1351,7 +1366,7 @@ def _main(argv=None):
         shared_expert_shm_bytes=_shx_shm_per_layer,
     )
     _moe_clamp_log = MoePipeClampLogger()
-    moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker)
+    moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker and multi_plan is None)
     cross_pipe = bool(a.pipeline or dense_cross_pipe or moe_cross_pipe)
     if arch.moe and a.expert_workers and not a.worker:
         log(f"moe cross-layer pipeline: {'on' if moe_cross_pipe else 'off'} "
@@ -1402,7 +1417,7 @@ def _main(argv=None):
         sig=sig, todo=todo, last_app=last_app, ends_too=ends_too, mtp_choice=mtp_choice,
         mtp_experts_choice=mtp_experts_choice, head_choice=head_choice, clock=clock, t0=T0, log=log,
         worker_active=worker_active, shared_store_cls=SharedChunkStore, dense_part_fn=dense_part,
-        cap_coord=cap_coord, lead_gate_fn=lead_gate,
+        cap_coord=cap_coord, lead_gate_fn=lead_gate, multi_plan=multi_plan,
     )
 
     if a.worker:
@@ -1753,8 +1768,8 @@ def _main(argv=None):
                     calls_max[0] = max(calls_max[0], publish_moe_tasks_maybe_dshards(
                         capd=capd, l=l, layer=layer, pfx=arch.layer_prefix(l), hres=hres, calls=recd.calls,
                         hsrc=hsrc, ctx=ctx, store=_d_store_s, sig=sig, n_gpus=_dense_shard_n_gpus(),
-                        save_dense=bool((a.pipeline or moe_cross_pipe) and not a.record_to),
-                        allow_dshards=bool(a.expert_workers and not up_on and not a.record_to),
+                        save_dense=bool((a.pipeline or moe_cross_pipe) and not a.record_to and multi_plan is None),
+                        allow_dshards=bool(a.expert_workers and not up_on and not a.record_to and multi_plan is None),
                         capture_spill=bool(a.capture_spill),
                         save_dense_fn=save_dense_task, save_calls_fn=_save_calls_file, log=log,
                     ))
@@ -1813,7 +1828,7 @@ def _main(argv=None):
                     _shx_prepop.submit(nxt_l)
                 with clock.phase("rounding"):
                     _ps = prof.start("lead.quantise_layer")
-                    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped),
+                    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped and multi_plan is None),
                                         prior_etap=prior_etap, prior_etap_apps=prior_etap_apps,
                                         async_commit=use_async_l,
                                         on_committed=(_on_layer_committed if use_async_l else None))

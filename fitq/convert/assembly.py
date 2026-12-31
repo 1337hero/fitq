@@ -208,19 +208,48 @@ def persist_active_shm_streams_to_disk(
         disk_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         return False
-    copied = 0
+    try:
+        disk_dev = disk_dir.stat().st_dev
+    except OSError:
+        disk_dev = None
+    candidates: list[tuple[object, Path]] = []
     for st_obj in list(streams.values()):
-        tmp: Path | None = None
+        created_map = getattr(st_obj, "created", None)
+        if isinstance(created_map, dict) and created_map.get(disk_par):
+            # Never persist freshly-created empty sparse files (e.g., after a failed resume check).
+            continue
         try:
             src = st_obj.path(disk_par)
             if not (src.is_file() and src.stat().st_size == st_obj.nbytes):
                 continue
-            dst = disk_dir / src.name
+        except OSError:
+            continue
+        candidates.append((st_obj, src))
+    if not candidates:
+        return False
+
+    copied_dsts: list[Path] = []
+    persisted = 0
+    for st_obj, src in candidates:
+        dst = disk_dir / src.name
+        tmp: Path | None = None
+        try:
+            same_fs = disk_dev is not None and src.stat().st_dev == disk_dev
+            if same_fs:
+                # Zero-copy atomic move on the same filesystem (e.g. --work on /dev/shm):
+                # uses 0 extra bytes so crash-persist still succeeds even at 100% quota/disk.
+                try:
+                    os.replace(src, dst)
+                    persisted += 1
+                    continue
+                except OSError:
+                    pass
             tmp = disk_dir / f".{src.name}.{os.getpid()}.tmp"
             shutil.copyfile(src, tmp)
             os.replace(tmp, dst)
             tmp = None
-            copied += 1
+            copied_dsts.append(dst)
+            persisted += 1
         except OSError:
             if tmp is not None:
                 try:
@@ -228,7 +257,7 @@ def persist_active_shm_streams_to_disk(
                 except OSError:
                     pass
             continue
-    if copied > 0:
+    if persisted == len(candidates):
         from fitq.convert.runtime.atomic import atomic_write_json
 
         resolved = str(disk_dir.resolve())
@@ -237,6 +266,12 @@ def persist_active_shm_streams_to_disk(
             return True
         except OSError:
             return False
+    # Partial cross-FS persistence failed: remove partial copies so placement.json is not corrupted.
+    for dst in copied_dsts:
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
     return False
 
 

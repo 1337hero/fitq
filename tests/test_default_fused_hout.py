@@ -93,9 +93,10 @@ def test_blend_hout_dirs_exact_linearity_sha_guard_and_prune(tmp_path: Path) -> 
         {"q_proj": torch.randn(16, 16, generator=gen), "o_proj": torch.randn(12, 12, generator=gen)},
         {"q_proj": torch.randn(16, 16, generator=gen), "down_proj": torch.randn(8, 8, generator=gen)},
     ]
-    # Symmetrize into PSD-like matrices
-    mats_a = [{k: v @ v.T for k, v in lm.items()} for lm in mats_a]
-    mats_b = [{k: v @ v.T for k, v in lm.items()} for lm in mats_b]
+    # Symmetrize explicitly so want matches _make_packed_hout_dir's symmetric packed FP32 matrices bit-for-bit
+    # across all BLAS ISAs (v @ v.T can differ from its transpose by 1 ULP under AVX-512 SGEMM).
+    mats_a = [{k: 0.5 * ((m := v @ v.T) + m.T) for k, v in lm.items()} for lm in mats_a]
+    mats_b = [{k: 0.5 * ((m := v @ v.T) + m.T) for k, v in lm.items()} for lm in mats_b]
 
     dir_a = _make_packed_hout_dir(tmp_path / "hout_gen", mats_a, ids_sha="sha_gen_111")
     dir_b = _make_packed_hout_dir(tmp_path / "hout_pers", mats_b, ids_sha="sha_pers_222")

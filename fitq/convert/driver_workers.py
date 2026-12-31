@@ -104,6 +104,8 @@ class Pending(Exception):
 def _est_part_obj_bytes(obj) -> int:
     if not isinstance(obj, dict):
         return 0
+    if isinstance(obj.get("multi_outputs"), list):
+        return sum(_est_part_obj_bytes(sub) for sub in obj["multi_outputs"])
     total = 0
     for rec in obj.get("records") or ():
         if hasattr(rec, "est_bytes") and hasattr(rec, "materialize"):
@@ -163,7 +165,19 @@ class ChunkStore:
         self.c0 = dict(pmvit.COUNTS)
 
     def _write_part(self, key: str, obj, enc: dict) -> None:
-        if isinstance(obj, dict) and isinstance(obj.get("records"), list):
+        if isinstance(obj, dict) and isinstance(obj.get("multi_outputs"), list):
+            from fitq.format.expert_pack_async import materialize_part_records
+            new_subs = []
+            changed = False
+            for sub in obj["multi_outputs"]:
+                if isinstance(sub, dict) and isinstance(sub.get("records"), list) and any(hasattr(r, "materialize") for r in sub["records"]):
+                    new_subs.append(dict(sub, records=materialize_part_records(sub["records"])))
+                    changed = True
+                else:
+                    new_subs.append(sub)
+            if changed:
+                obj = dict(obj, multi_outputs=new_subs)
+        elif isinstance(obj, dict) and isinstance(obj.get("records"), list):
             if any(hasattr(r, "materialize") for r in obj["records"]):
                 from fitq.format.expert_pack_async import materialize_part_records
                 obj = dict(obj, records=materialize_part_records(obj["records"]))
@@ -604,6 +618,172 @@ def dense_stage_sharded(
         plan["order"], [parts_by_tag[t["tag"]] for t in tasks], pfx, c, plan["pstats_exact"],
         expected_slices=plan.get("expected_slices"),
     )
+
+
+def dense_stage_sharded_multi(
+    layer, l: int, pfx: str, hres: dict, hd, ctxs: list, store, *,
+    capd: Path, sig: str, log: Callable[[str], None], hsrc=None, n_gpus: int = 1,
+    stats_acc: dict[str, int] | None = None,
+) -> list[tuple[list, dict, dict]]:
+    """Run multi-output dense linears across lead + ``--worker`` GPUs grouped by input Hessian leader."""
+    from fitq.convert.layer import _validate_dense_linears
+    from fitq.convert.multi_round import round_dense_multi
+    from fitq.format.records import SignVector
+
+    can_shard = bool(store is not None and getattr(store, "claim", None) is not None and int(n_gpus) >= 2)
+    names = _validate_dense_linears(layer, pfx, hres)
+    if not can_shard or len(names) <= 1:
+        return round_dense_multi(layer, l, pfx, f"L{l}", hres, hd, ctxs, log, stats_acc=stats_acc)
+
+    # Group linears by their shared input Hessian leader so stacked siblings stay together (0-bit exact).
+    by_leader: dict[str, list[str]] = {}
+    for nm in names:
+        ld = hres["leader"][nm]
+        by_leader.setdefault(ld, []).append(nm)
+    if len(by_leader) <= 1:
+        return round_dense_multi(layer, l, pfx, f"L{l}", hres, hd, ctxs, log, stats_acc=stats_acc)
+
+    mods = dict(layer.named_modules())
+    def _group_cost(item: tuple[str, list[str]]) -> tuple[int, str]:
+        ld, nms = item
+        tot = sum(int(mods[n].weight.numel()) for n in nms if n in mods and hasattr(mods[n], "weight"))
+        return (-tot, ld)
+
+    ordered_groups = sorted(by_leader.items(), key=_group_cost)
+    any_two = any(bool(c.twosided) for c in ctxs)
+    tasks: list[dict] = []
+    for idx, (ld, nms) in enumerate(ordered_groups):
+        tot_numel = sum(int(mods[n].weight.numel()) for n in nms if n in mods and hasattr(mods[n], "weight"))
+        tasks.append({
+            "tag": f"d00_{idx:04d}",
+            "names": list(nms),
+            "leaders": [ld],
+            "numel": int(tot_numel),
+            "two": bool(any_two),
+        })
+
+    dcap = capd / f"L{l:03d}.dshards"
+    dcap.mkdir(parents=True, exist_ok=True)
+    todo_tasks = [t for t in tasks if not (store.dir / f"{t['tag']}.pt").exists()]
+    blob_dir, need_direct_hout, leader_files, man_tasks = write_dense_shard_blobs(
+        dcap=dcap, l=l, stage=0, hres=hres, hd=hd, hsrc=hsrc,
+        tasks=tasks, todo_tasks=todo_tasks, store_dir=store.dir,
+        copy_task_meta=_copy_task_meta,
+        io_workers_cap=max(1, min(8, get_affinity_cpu_count())),
+    )
+    man = {
+        "sig": sig, "layer": l, "stage": 0, "multi_output": True,
+        "order": list(names),
+        "hres_meta": {"leader": dict(hres["leader"]), "n": dict(hres["n"]), "n_tok": hres.get("n_tok")},
+        "leader_files": leader_files, "tasks": man_tasks,
+    }
+    if blob_dir != dcap:
+        man["blob_dir"] = str(blob_dir)
+    if need_direct_hout and any_two:
+        hout_fname = hsrc.layer_filename(l) if (hsrc is not None and hasattr(hsrc, "layer_filename")) else f"layer{l:03d}.pt"
+        man["hout_source"] = {"layer": int(l), "file": hout_fname}
+    mp = dcap / "manifest_00.json"
+    if todo_tasks or not mp.exists():
+        atomic_write_json(mp, man)
+
+    def _run_lead_task(mt: dict) -> dict:
+        hres_sub = {"leader": dict(hres["leader"]), "n": dict(hres["n"]), "H": {ld: hres["H"][ld] for ld in mt["leaders"]}}
+        if "n_tok" in hres:
+            hres_sub["n_tok"] = hres["n_tok"]
+        if "up" in hres:
+            up_sub = {ld: hres["up"][ld] for ld in mt["leaders"] if ld in hres["up"]}
+            if up_sub:
+                hres_sub["up"] = up_sub
+        hout_sub = ({n: hd[n] for n in mt["names"] if n in hd} if isinstance(hd, dict) else (
+            hsrc.layer_dense_subset(l, set(mt["names"])) if (hsrc is not None and any_two) else None
+        ))
+        store.before()
+        task_ctxs = [dataclasses.replace(c, signs_done=set()) for c in ctxs]
+        outs = round_dense_multi(layer, l, pfx, f"L{l}", hres_sub, hout_sub, task_ctxs, log, only=set(mt["names"]), stats_acc=stats_acc)
+        saved_t = {"multi_outputs": [{"records": r_i, "stats": s_i, "orig": o_i} for r_i, s_i, o_i in outs]}
+        store.save(mt["tag"], saved_t)
+        return saved_t
+
+    parts_by_tag: dict[str, dict] = {}
+    deferred: dict[str, dict] = {}
+    completed = False
+    try:
+        for mt in man["tasks"]:
+            tag = mt["tag"]
+            saved = store.load(tag)
+            if saved is not None:
+                parts_by_tag[tag] = saved
+            elif store.claim(tag) and store.load(tag) is None:
+                parts_by_tag[tag] = _run_lead_task(mt)
+            else:
+                deferred[tag] = mt
+        poll_fn = getattr(store, "poll", None)
+        while deferred:
+            if poll_fn is not None:
+                progressed = False
+                for tag, mt in list(deferred.items()):
+                    status, got_list = poll_fn(tag, [tag])
+                    if status == "done":
+                        del deferred[tag]
+                        parts_by_tag[tag] = got_list[0]
+                        progressed = True
+                    elif status == "taken_over":
+                        del deferred[tag]
+                        parts_by_tag[tag] = _run_lead_task(mt)
+                        progressed = True
+                        break
+                if not progressed and deferred:
+                    first_tag = next(iter(deferred))
+                    store.wait_tick(first_tag, [first_tag], block=True)
+            else:
+                tag, mt = next(iter(deferred.items()))
+                del deferred[tag]
+                got_list = store.wait(tag, [tag], block=True)
+                if got_list is None:
+                    parts_by_tag[tag] = _run_lead_task(mt)
+                else:
+                    parts_by_tag[tag] = got_list[0]
+        completed = True
+    finally:
+        if completed and todo_tasks:
+            mp.unlink(missing_ok=True)
+            blob_dir_p = Path(man["blob_dir"]) if man.get("blob_dir") else dcap
+            for lf in leader_files.values():
+                (blob_dir_p / lf).unlink(missing_ok=True)
+            seen_hf: set[str] = set()
+            for mt in man["tasks"]:
+                hf = mt.get("hout_file")
+                if hf and hf not in seen_hf:
+                    seen_hf.add(hf)
+                    (blob_dir_p / hf).unlink(missing_ok=True)
+            cleanup_dense_shard_blob_dir(man.get("blob_dir"), dcap)
+
+    # Merge shard outputs in deterministic layer name order with SignVector dedup per output.
+    leader_to_tag = {t["leaders"][0]: t["tag"] for t in tasks}
+    seen_tags_order: list[str] = []
+    for nm in names:
+        tg = leader_to_tag[hres["leader"][nm]]
+        if tg not in seen_tags_order:
+            seen_tags_order.append(tg)
+    n_out = len(ctxs)
+    merged: list[tuple[list, dict, dict]] = []
+    for oi in range(n_out):
+        recs: list = []
+        stats_i: dict = {}
+        orig_i: dict = {}
+        seen_signs: set[str] = set(ctxs[oi].signs_done)
+        for tg in seen_tags_order:
+            sub = parts_by_tag[tg]["multi_outputs"][oi]
+            for r in sub["records"]:
+                if isinstance(r, SignVector):
+                    if r.key in seen_signs:
+                        continue
+                    seen_signs.add(r.key)
+                recs.append(r)
+            stats_i.update(sub["stats"])
+            orig_i.update(sub["orig"])
+        merged.append((recs, stats_i, orig_i))
+    return merged
 
 
 def drain_dense_shards_block(
@@ -1445,11 +1625,13 @@ class WorkerCoordinator:
         dense_part_fn: Callable, cap_coord: CaptureShardCoordinator,
         lead_gate_fn: Callable[[], bool] | None = None,
         mtp_experts_choice=None,
+        multi_plan=None,
     ):
         self.a, self.arch, self.st, self.ctx, self.hsrc = a, arch, st, ctx, hsrc
         self.dev, self.work, self.tdir, self.capd = dev, work, tdir, capd
         self.sig, self.todo, self.last_app, self.ends_too = sig, todo, last_app, ends_too
         self.mtp_choice, self.mtp_experts_choice, self.head_choice, self.clock = mtp_choice, mtp_experts_choice, head_choice, clock
+        self.multi_plan = multi_plan
         self.t0, self.log, self.worker_active = t0, log, worker_active
         self.shared_store_cls, self.dense_part_fn = shared_store_cls, dense_part_fn
         self.cap_coord, self.lead_gate_fn = cap_coord, lead_gate_fn
@@ -1809,11 +1991,22 @@ class WorkerCoordinator:
                         self.arch.maybe_offload_experts_for_rounding(blk, l, where=f"{who} {name}")
                     hall_p = (self.capd / f"{name}.hall.pt") if (l >= 0 and not self.a.record_to) else None
                     with self.clock.phase("rounding"):
-                        round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
-                                      chunks=store, shared_down_hout=shared_dn_hout,
-                                      prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
-                                      prior_etap_apps=prior_etap_apps, should_yield=should_yield,
-                                      hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
+                        if self.multi_plan is not None and l >= 0:
+                            from fitq.convert.multi_round import round_experts_multi
+                            worker_ctxs = [dataclasses.replace(c_i, signs_done=set()) for c_i in self.multi_plan.all_ctxs(self.ctx)]
+                            round_experts_multi(
+                                exb, *args[:4], calls, hx, worker_ctxs, self.log, tap_chunk=self.a.tap_chunk,
+                                chunks=store, shared_down_hout=shared_dn_hout,
+                                prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                                prior_etap_apps=prior_etap_apps, should_yield=should_yield,
+                                hall_path=hall_p, n_workers_hint=self._active_n_workers_hint(),
+                            )
+                        else:
+                            round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
+                                          chunks=store, shared_down_hout=shared_dn_hout,
+                                          prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                                          prior_etap_apps=prior_etap_apps, should_yield=should_yield,
+                                          hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
                     del exb, calls, shared_dn_hout
                     did = True
         finally:
@@ -1872,13 +2065,23 @@ class WorkerCoordinator:
                     t0 = time.time()
                     with self.clock.phase("rounding"):
                         store.before()
-                        r, s, o = round_dense(blk, l, pfx, f"L{l}", hres_sub, hout_sub,
-                                              dataclasses.replace(self.ctx, signs_done=set()), self.log,
-                                              only=set(mt["names"]), row_slices=_task_row_slices(mt))
-                    store.save(tag, {"records": r, "stats": s, "orig": o})
+                        if man.get("multi_output") and self.multi_plan is not None:
+                            from fitq.convert.multi_round import round_dense_multi
+                            worker_ctxs = [dataclasses.replace(c_i, signs_done=set()) for c_i in self.multi_plan.all_ctxs(self.ctx)]
+                            outs = round_dense_multi(
+                                blk, l, pfx, f"L{l}", hres_sub, hout_sub, worker_ctxs, self.log,
+                                only=set(mt["names"]),
+                            )
+                            part_payload = {"multi_outputs": [{"records": r_i, "stats": s_i, "orig": o_i} for r_i, s_i, o_i in outs]}
+                        else:
+                            r, s, o = round_dense(blk, l, pfx, f"L{l}", hres_sub, hout_sub,
+                                                  dataclasses.replace(self.ctx, signs_done=set()), self.log,
+                                                  only=set(mt["names"]), row_slices=_task_row_slices(mt))
+                            part_payload = {"records": r, "stats": s, "orig": o}
+                    store.save(tag, part_payload)
                     rr_sfx = f"[{mt['row_range'][0]}:{mt['row_range'][1]}]" if mt.get("row_range") is not None else ""
                     self.log(f"{who}: L{l:03d} dense shard {tag} ({','.join(mt['names'])}{rr_sfx}) {time.time() - t0:.1f}s")
-                    del hres_sub, hout_sub, r, s, o
+                    del hres_sub, hout_sub, part_payload
                     did = True
                     if who == "worker" and self.cap_coord.has_open_capture():
                         return True

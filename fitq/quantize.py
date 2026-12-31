@@ -293,6 +293,28 @@ def _write_pipeline_state(path: Path, state: dict) -> None:
     atomic_write_json(path, state, indent=2, sort_keys=True, trailing_newline=True)
 
 
+def _signature_fields_for_plan(plan: dict) -> dict:
+    """Normalized diagnostic fields recorded in ``pipeline_state.json`` for signature-mismatch hints."""
+    work_dir = plan.get("work")
+    sizing_norm = plan.get("sizing")
+    if isinstance(sizing_norm, dict) and sizing_norm.get("auto_width_map") and work_dir:
+        sizing_norm = {
+            **sizing_norm,
+            "auto_width_map": _relativize_argv_for_work_dir([str(sizing_norm["auto_width_map"])], work_dir)[0],
+        }
+    out_val = str(Path(plan["out"]).resolve()) if plan.get("out") else plan.get("out")
+    fields = {
+        k: plan.get(k) for k in (
+            "model", "gpus", "device", "table", "embedding", "vision", "mtp", "mtp_experts",
+            "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
+            "trust_remote_code", "calib_sources_sha256", "also_out",
+        )
+    }
+    fields["sizing"] = sizing_norm
+    fields["out"] = out_val
+    return fields
+
+
 def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
     """Load and verify existing ``pipeline_state.json`` for resume, or initialize a new one atomically."""
     state_path = Path(plan["work"]) / "pipeline_state.json"
@@ -308,14 +330,12 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
             diff_hint = ""
             prev_fields = prev.get("signature_fields")
             if isinstance(prev_fields, dict):
-                cur_fields = {
-                    k: plan.get(k) for k in (
-                        "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp", "mtp_experts",
-                        "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
-                        "trust_remote_code", "calib_sources_sha256",
-                    )
-                }
-                changed = [k for k in sorted(cur_fields) if prev_fields.get(k) != cur_fields.get(k)]
+                cur_fields = _signature_fields_for_plan(plan)
+                # Only compare fields that exist in prev_fields (older state files may omit out/also_out).
+                changed = [
+                    k for k in sorted(cur_fields)
+                    if k in prev_fields and prev_fields.get(k) != cur_fields.get(k)
+                ]
                 if changed:
                     diff_hint = f" [changed: {', '.join(changed)}]"
             raise QuantizeError(
@@ -327,13 +347,7 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
     state = {
         "format": PIPELINE_STATE_FORMAT,
         "signature": sig,
-        "signature_fields": {
-            k: plan.get(k) for k in (
-                "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp", "mtp_experts",
-                "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
-                "trust_remote_code", "calib_sources_sha256",
-            )
-        },
+        "signature_fields": _signature_fields_for_plan(plan),
         "toolchain": plan.get("toolchain") or _collect_toolchain_metadata(),
         "stages": {s["name"]: {"state": StageState.PENDING.value, "rc": None} for s in plan["stages"]},
     }

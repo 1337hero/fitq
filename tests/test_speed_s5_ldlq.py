@@ -176,8 +176,10 @@ def test_s5_plain8_triton_0bit_exact(monkeypatch, fp32_scales: bool, shape: tupl
 
 
 @needs_sm80
-def test_s5_srow_refit_algebraic_hout_guard_accept_and_reject() -> None:
+def test_s5_srow_refit_algebraic_hout_guard_accept_and_reject(monkeypatch) -> None:
     """Algebraic H_out guard matches direct quadratic evaluation on accept and rejects H_out-worsening refits."""
+    # Test the algebraic H_out per-row refit guard in isolation from default-on matrix-level energy_preserve_srow.
+    monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "0")
     dev = torch.device("cuda:0")
     cc = CodeChoice("fq4", "1x", snapshot="2.0-dev", starts=1)
     q = cc.quantizer("w", fp32_scales=True, srow_refit=True)

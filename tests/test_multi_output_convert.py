@@ -807,10 +807,7 @@ def test_multi_output_validation_and_flag_refusals(tmp_path: Path) -> None:
     for bad_flag in (
         ["--record-to", str(tmp_path / "rec")],
         ["--dense-only"],
-        ["--expert-workers"],
-        ["--worker"],
         ["--pipeline", "1"],
-        ["--capture-shards", "2"],
         ["--low-disk-noresume"],
     ):
         av = [tok for tok in _base_driver_argv(model_dir, calib_dir, out4, tmp_path / "w_incompat", width_map=map4, extra=[*bad_flag, "--also-out", f"{out2}={map2}"]) if tok != "--keep-work"]
@@ -1396,3 +1393,114 @@ def test_multi_output_default_write_procs_none_writes_run_json_on_resume(
     run_doc_all_done = json.loads((work / "run.json").read_text(encoding="utf-8"))
     assert run_doc_all_done["write_procs"] is None
     assert run_doc_all_done["write_threads"] is None
+
+
+def test_quantize_also_out_preserves_multi_gpu_lead_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-GPU fitq quantize with --also-out must keep lead+workers across all GPUs (not downgrade to 1-GPU)."""
+    model_dir = _make_tiny_moe_ling3(tmp_path / "model_mg")
+    calib_dir = _make_calib_dir(tmp_path / "calib_mg", rows=4, seq_len=16)
+    map4, map2 = _write_4bpw_and_2bpw_maps(tmp_path, model_dir)
+    out4, out2 = tmp_path / "mg_out4", tmp_path / "mg_out2"
+
+    monkeypatch.setattr(fq_quantize, "parse_gpus", lambda spec: ["0", "1"])
+    monkeypatch.setattr(fq_quantize, "_query_gpu_total_vram_bytes", lambda gpus: [24 * (1 << 30)] * len(gpus))
+    a = fq_quantize.parser().parse_args([
+        "--model", str(model_dir), "--calib", str(calib_dir), "--width-map", str(map4),
+        "--out", str(out4), "--also-out", f"{out2}={map2}", "--gpus", "0,1",
+    ])
+    plan = fq_quantize.build_plan(a)
+    conv = next(s for s in plan["stages"] if s["name"] == "convert")
+    mg = conv.get("multi_gpu")
+    assert isinstance(mg, dict), f"expected multi_gpu convert stage, got: {conv}"
+    assert mg["mode"] == "moe_lead_workers"
+    assert mg["gpus"] == ["0", "1"]
+    assert "--also-out" in mg["lead"]["argv"]
+    assert "--pipeline" not in mg["lead"]["argv"]
+    assert "--expert-workers" in mg["lead"]["argv"]
+    assert len(mg["workers"]) == 1
+    assert "--also-out" in mg["workers"][0]["argv"]
+    assert "--worker" in mg["workers"][0]["argv"]
+
+
+def test_multi_output_expert_workers_lead_plus_worker_0bit_parity(tmp_path: Path, cpu_trellis) -> None:
+    """Real 2-process (--expert-workers lead + --worker) --also-out MoE run must match 1-process 0-bit exactly."""
+    import os as _os
+    import time as _time
+
+    model_dir = _make_tiny_moe_ling3(tmp_path / "model_mw")
+    calib_dir = _make_calib_dir(tmp_path / "calib_mw", rows=4, seq_len=16)
+    map4, map2 = _write_4bpw_and_2bpw_maps(tmp_path, model_dir)
+
+    # 1. Single-process reference (--tap-chunk 2 auto-aligns expert_chunk=2 -> 2 chunks over 4 experts)
+    ref4, ref2, w_ref = tmp_path / "ref4", tmp_path / "ref2", tmp_path / "w_ref"
+    _run_driver(_base_driver_argv(
+        model_dir, calib_dir, ref4, w_ref, width_map=map4,
+        extra=["--tap-chunk", "2", "--also-out", f"{ref2}={map2}"],
+    ))
+
+    # 2. 2-process multi-worker (--expert-workers + --worker, --capture-shards 2)
+    mg4, mg2, w_mg = tmp_path / "mg4", tmp_path / "mg2", tmp_path / "w_mg"
+    base_av = _base_driver_argv(
+        model_dir, calib_dir, mg4, w_mg, width_map=map4,
+        extra=[
+            "--tap-chunk", "2",
+            "--capture-shards", "2",
+            "--lead-claim-idle-min", "0", "--lead-claim-grace-min", "0",
+            "--also-out", f"{mg2}={map2}",
+        ],
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    cur_pp = _os.environ.get("PYTHONPATH", "")
+    env = {
+        **_os.environ,
+        "PYTHONPATH": f"{repo_root}:{cur_pp}" if cur_pp else repo_root,
+        "FITQ_CPU_TRELLIS_TEST": "1",
+    }
+    # Run lead & worker in subprocesses using our real driver CLI entry point (cpu_trellis patch via helper script).
+    helper = tmp_path / "run_driver_cpu.py"
+    helper.write_text(
+        "import sys\n"
+        "from fitq.convert.enc.pmvit import PMCode\n"
+        "from fitq.convert import driver\n"
+        "from tests.test_multi_output_convert import _cpu_fitq2_encode\n"
+        "orig = PMCode._encode\n"
+        "def _disp(self, X, keep=None, info=None, out_dec=None):\n"
+        "    return _cpu_fitq2_encode(self, X, keep=keep, info=info, out_dec=out_dec) if (not X.is_cuda and not X.is_mps) else orig(self, X, keep, info, out_dec)\n"
+        "PMCode._encode = _disp\n"
+        "driver.main(sys.argv[1:])\n",
+        encoding="utf-8",
+    )
+    lead_p = subprocess.Popen(
+        [sys.executable, str(helper), *base_av, "--expert-workers"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    work_p = None
+    try:
+        # Wait for lead to initialize state.json before starting worker (same as fitq quantize orchestrator).
+        deadline = _time.time() + 30.0
+        while not (w_mg / "state.json").is_file() and _time.time() < deadline and lead_p.poll() is None:
+            _time.sleep(0.1)
+        work_p = subprocess.Popen(
+            [sys.executable, str(helper), *base_av, "--worker"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        lead_out, lead_err = lead_p.communicate(timeout=180)
+        if lead_p.returncode != 0:
+            work_p.terminate()
+            w_out, w_err = work_p.communicate(timeout=15)
+            raise AssertionError(
+                f"lead rc={lead_p.returncode}\nLEAD STDOUT:\n{lead_out}\nLEAD STDERR:\n{lead_err}\n"
+                f"WORK STDOUT:\n{w_out}\nWORK STDERR:\n{w_err}"
+            )
+        work_out, work_err = work_p.communicate(timeout=60)
+    finally:
+        if lead_p.poll() is None:
+            lead_p.kill()
+        if work_p is not None and work_p.poll() is None:
+            work_p.kill()
+    assert work_p.returncode == 0, f"worker rc={work_p.returncode}\nSTDOUT:\n{work_out}\nSTDERR:\n{work_err}"
+
+    verify_target(mg4, check_payloads=True)
+    verify_target(mg2, check_payloads=True)
+    _assert_checkpoints_0bit_identical(ref4, mg4)
+    _assert_checkpoints_0bit_identical(ref2, mg2)

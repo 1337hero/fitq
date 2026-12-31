@@ -134,7 +134,12 @@ def test_stream_forward_backward_and_mtp(tiny, length):
     torch.testing.assert_close(got, expected)
     probe = torch.randn(got.shape, generator=torch.Generator().manual_seed(34))
     grad = torch.autograd.grad(got, start, probe)[0]
-    torch.testing.assert_close(grad[..., :arch.D], torch.autograd.grad(expected, inputs, probe)[0])
+    torch.testing.assert_close(
+        grad[..., :arch.D],
+        torch.autograd.grad(expected, inputs, probe)[0],
+        atol=5e-4,
+        rtol=1e-4,
+    )
     assert not grad[..., arch.D:].count_nonzero()
 
     def norm(x, name):

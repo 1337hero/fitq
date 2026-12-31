@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
+import os
+from pathlib import Path
 from types import SimpleNamespace
 import weakref
 
@@ -502,6 +504,14 @@ def test_teardown_auto_shm_streams_always_unlinks_shm_and_cleans_partial_tmp(tmp
         _P(d).write_bytes(b"partial")
         raise OSError(_errno.ENOSPC, "No space left on device")
 
+    # Force cross-FS fallback so copyfile error path is exercised even inside tmp_path.
+    real_replace = os.replace
+    def _exdev_from_shm(s, d):
+        if Path(s).parent == shm_dir:
+            raise OSError(_errno.EXDEV, "Invalid cross-device link")
+        return real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", _exdev_from_shm)
     monkeypatch.setattr(_shutil, "copyfile", _boom_copy)
     streams = {"base": _FakeStream()}
     asm.teardown_auto_shm_streams(
@@ -510,6 +520,7 @@ def test_teardown_auto_shm_streams_always_unlinks_shm_and_cleans_partial_tmp(tmp
     assert not shm_dir.exists(), "auto /dev/shm/fitq-streams-* must be unlinked even if disk persist fails"
     disk_dir = tdir / "streams"
     assert not list(disk_dir.glob("*.tmp")), "partial .tmp files must be removed on copyfile OSError"
+    assert not (disk_dir / "placement.json").exists(), "placement.json must not be written when persist fails"
 
     # Also prove teardown_auto_shm_streams still unlinks shm_dir if persist raises unexpectedly.
     shm_dir2 = tmp_path / "fitq-streams-12345-cafebabe"
@@ -520,3 +531,98 @@ def test_teardown_auto_shm_streams_always_unlinks_shm_and_cleans_partial_tmp(tmp
             shm_dir2, {}, tdir, state_path=state_p, exit_phases=("done",), persist=True,
         )
     assert not shm_dir2.exists()
+
+
+def test_persist_active_shm_streams_same_fs_zero_copy_and_skips_created_sparse(tmp_path, monkeypatch):
+    import json as _json
+    import shutil as _shutil
+    from fitq.convert import assembly as asm
+
+    shm_dir = tmp_path / "fitq-streams-99999-aabbccdd"
+    shm_dir.mkdir()
+    src_base = shm_dir / "base.h1.bin"
+    src_base.write_bytes(b"LIVE" * 16)
+    src_sparse = shm_dir / "long.h1.bin"
+    src_sparse.write_bytes(b"\x00" * 64)
+    tdir = tmp_path / "transient"
+    state_p = tmp_path / "state.json"
+    state_p.write_text(_json.dumps({"next": 3, "parity": 1, "phase": "trunk"}))
+
+    class _FakeStream:
+        def __init__(self, p: Path, created_flag: bool):
+            self._p = p
+            self.nbytes = 64
+            self.h = {}
+            self.created = {1: created_flag}
+
+        def path(self, par):
+            return self._p
+
+    def _forbid_copy(s, d):
+        raise AssertionError("same-FS persist must use zero-copy os.replace, not shutil.copyfile")
+
+    monkeypatch.setattr(_shutil, "copyfile", _forbid_copy)
+    streams = {
+        "base": _FakeStream(src_base, created_flag=False),
+        "long": _FakeStream(src_sparse, created_flag=True),
+    }
+    ok = asm.persist_active_shm_streams_to_disk(
+        shm_dir, streams, tdir, state_path=state_p, exit_phases=("done",),
+    )
+    assert ok is True
+    disk_dir = tdir / "streams"
+    assert (disk_dir / "base.h1.bin").read_bytes() == b"LIVE" * 16
+    assert not (disk_dir / "long.h1.bin").exists(), "freshly-created empty sparse stream must never be persisted"
+    rec = _json.loads((disk_dir / "placement.json").read_text())
+    assert rec == {"h0": str(disk_dir.resolve()), "h1": str(disk_dir.resolve())}
+
+
+def test_persist_active_shm_streams_partial_cross_fs_failure_rolls_back(tmp_path, monkeypatch):
+    import errno as _errno
+    import json as _json
+    import shutil as _shutil
+    from fitq.convert import assembly as asm
+
+    shm_dir = tmp_path / "fitq-streams-99999-11223344"
+    shm_dir.mkdir()
+    src_a = shm_dir / "base.h0.bin"
+    src_b = shm_dir / "long.h0.bin"
+    src_a.write_bytes(b"AAAA" * 16)
+    src_b.write_bytes(b"BBBB" * 16)
+    tdir = tmp_path / "transient"
+    state_p = tmp_path / "state.json"
+    state_p.write_text(_json.dumps({"next": 2, "parity": 0, "phase": "trunk"}))
+
+    class _FakeStream:
+        def __init__(self, p: Path):
+            self._p = p
+            self.nbytes = 64
+            self.h = {}
+            self.created = {0: False}
+
+        def path(self, par):
+            return self._p
+
+    real_replace = os.replace
+    real_copyfile = _shutil.copyfile
+
+    def _exdev_from_shm(s, d):
+        if Path(s).parent == shm_dir:
+            raise OSError(_errno.EXDEV, "Invalid cross-device link")
+        return real_replace(s, d)
+
+    def _copy_fail_second(s, d):
+        if Path(s) == src_b:
+            raise OSError(_errno.ENOSPC, "No space left on device")
+        return real_copyfile(s, d)
+
+    monkeypatch.setattr(os, "replace", _exdev_from_shm)
+    monkeypatch.setattr(_shutil, "copyfile", _copy_fail_second)
+    streams = {"base": _FakeStream(src_a), "long": _FakeStream(src_b)}
+    ok = asm.persist_active_shm_streams_to_disk(
+        shm_dir, streams, tdir, state_path=state_p, exit_phases=("done",),
+    )
+    assert ok is False
+    disk_dir = tdir / "streams"
+    assert not (disk_dir / "placement.json").exists(), "partial persist must not write placement.json"
+    assert not (disk_dir / "base.h0.bin").exists(), "partial persist must clean up already-copied streams"

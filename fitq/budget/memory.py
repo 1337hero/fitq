@@ -515,8 +515,9 @@ def estimate_conversion_resources(
     hess_gib = (max_linear_dim * max_linear_dim * 8.0 * 3.0) / float(GIB)
     act_gib = (calib_bs * seq_len * eff_hidden * 16.0 * 2.0) / float(GIB)
     cuda_base_gib = 1.5
+    moe_fisher_vram_gib = 6.0 if (is_moe and eff_fused_hout) else 0.0
     layer_work_gib = max(layer_bf16_gib * 2.2, layer_bf16_gib * 1.25 + per_layer_hout_acc_gib * 1.10)
-    min_gpu_vram_gib = cuda_base_gib + layer_work_gib + hess_gib + act_gib
+    min_gpu_vram_gib = cuda_base_gib + layer_work_gib + hess_gib + act_gib + moe_fisher_vram_gib
     if eff_seg > 1 and not eff_fused_hout:
         per_layer_seg_gib = max(layer_bf16_gib * 2.5, layer_bf16_gib * 1.25 + per_layer_hout_acc_gib)
         seg_hout_vram_gib = cuda_base_gib + float(eff_seg) * per_layer_seg_gib + act_gib
@@ -526,10 +527,17 @@ def estimate_conversion_resources(
 
     hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * 2.0) / float(GIB)
     loop_sens_extra = 2.0 if is_looped else 0.0
-    host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    per_rank_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    if is_moe and eff_fused_hout and n_gpus_i > 1:
+        # Multi-GPU fused Fisher+H_out runs n_gpus independent worker ranks with per-rank CPU staging.
+        host_ram_gib = (per_rank_ram_gib + 12.0) * float(n_gpus_i)
+    elif n_gpus_i > 1:
+        host_ram_gib = per_rank_ram_gib + 2.5 * float(n_gpus_i - 1)
+    else:
+        host_ram_gib = per_rank_ram_gib
     # Single shared budget on unified-memory SoCs (GB10 / Apple Silicon): do not double-count base + layer weights
     unified_ram_gib = (
-        max(peak_gpu_vram_gib, 3.0 + layer_work_gib + hess_gib + act_gib)
+        max(peak_gpu_vram_gib, 3.0 + layer_work_gib + hess_gib + act_gib + moe_fisher_vram_gib)
         + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
     )
 

@@ -345,6 +345,7 @@ def round_dense_multi(
     ctxs: list[LayerCtx],
     log,
     *,
+    only: set[str] | None = None,
     stats_acc: dict[str, int] | None = None,
 ) -> list[tuple[list, dict, dict]]:
     """Quantize dense linears for all outputs in one shared pass with Cholesky reuse & code deduplication."""
@@ -352,6 +353,8 @@ def round_dense_multi(
     dev = ctx0.device
     is_cuda = torch.device(dev).type == "cuda"
     names = _validate_dense_linears(layer, pfx, hres)
+    if only is not None:
+        names = [n for n in names if n in only]
     n_tok = int(hres.get("n_tok") or max(hres.get("n", {}).values(), default=0))
     ck = ctx0.settings.checkpoint_local if ctx0.settings is not None else (lambda n: n)
     n_out = len(ctxs)
@@ -916,10 +919,14 @@ def round_experts_multi(
     log,
     *,
     tap_chunk: int = 64,
+    chunks=None,
     shared_down_hout: torch.Tensor | None = None,
     prior_etap=None,
     prior_etap_sig: str | None = None,
     prior_etap_apps: list[int] | None = None,
+    should_yield=None,
+    hall_path=None,
+    n_workers_hint: int = 1,
     stats_acc: dict[str, int] | None = None,
 ) -> list[tuple[list, dict, dict | None]]:
     """Quantize routed experts for all outputs in one shared ExpertTap/FWHT/Cholesky pass."""
@@ -976,21 +983,96 @@ def round_experts_multi(
         _sign_record(c_i, k_gu, U_gu, records_per_out[oi])
 
     tap_plans = plan_expert_tap_chunks(E, tap_chunk, ctx0.expert_chunk, ctx0, pfx, xm)
+    tap_by_c0 = {c0: (es_tap, keys) for c0, es_tap, keys in tap_plans}
     flat_order = [e for _, es_tap, _ in tap_plans for e in es_tap]
     reordered = (flat_order != list(range(E))) or any(len(es) != tap_chunk for _, es, _ in tap_plans[:-1])
     outs_per_out: list[dict[int, list]] = [{} for _ in range(n_out)]
 
-    cached_hall = None
+    from fitq.convert.expert_tap_fast import try_load_shared_hall
+    cached_hall = (
+        try_load_shared_hall(hall_path, D, torch.device(dev))
+        if (hall_path is not None and prior_etap is None)
+        else None
+    )
     route_cache = ExpertRouteCache()
     n_unique = 0
     n_reused = 0
+    claim = getattr(chunks, "claim", None)
+    release_claim = getattr(chunks, "release_claim", None)
+    is_worker_store = bool(chunks is not None and not getattr(chunks, "lead", True))
+    can_yield = bool(should_yield is not None and is_worker_store)
+    queue, qi = [c0 for c0, _, _ in tap_plans], 0
+    deferred: dict[int, list[str]] = {}
+    _claimed_done: set[int] = set()
+    did_round_any = False
+    yielded_early = False
+
+    def _unpack_saved_parts(c0_k: int, parts_list: list[dict]) -> None:
+        for oi in range(n_out):
+            outs_per_out[oi][c0_k] = [p["multi_outputs"][oi] for p in parts_list]
 
     try:
-        for qi, (c0, es_tap, _keys) in enumerate(tap_plans):
+        while qi < len(queue) or deferred:
+            if can_yield and did_round_any and should_yield():
+                yielded_early = True
+                break
+            if qi == len(queue):
+                if is_worker_store:
+                    break
+                poll_fn = getattr(chunks, "poll", None)
+                if poll_fn is not None:
+                    progressed = False
+                    for dc0, dkeys in list(deferred.items()):
+                        status, got_all = poll_fn(f"t{dc0:04d}", dkeys)
+                        if status == "done":
+                            del deferred[dc0]
+                            _unpack_saved_parts(dc0, got_all)
+                            progressed = True
+                        elif status == "taken_over":
+                            del deferred[dc0]
+                            _claimed_done.discard(dc0)
+                            queue.append(dc0)
+                            progressed = True
+                            break
+                    if progressed:
+                        continue
+                    c0_first, keys_first = next(iter(deferred.items()))
+                    chunks.wait_tick(f"t{c0_first:04d}", keys_first)
+                    continue
+                for dc0, dkeys in list(deferred.items()):
+                    del deferred[dc0]
+                    got_all = chunks.wait(f"t{dc0:04d}", dkeys)
+                    if got_all is None:
+                        _claimed_done.discard(dc0)
+                        queue.append(dc0)
+                        break
+                    _unpack_saved_parts(dc0, got_all)
+                continue
+
+            c0 = queue[qi]
+            qi += 1
+            if c0 in _claimed_done:
+                continue
+            es_tap, keys = tap_by_c0[c0]
+            starts = list(range(0, len(es_tap), ctx0.expert_chunk))
+            saved = {e0: (chunks.load(k) if chunks is not None else None) for e0, k in zip(starts, keys)}
+            if all(v is not None for v in saved.values()):
+                _claimed_done.add(c0)
+                if not is_worker_store:
+                    _unpack_saved_parts(c0, [saved[e0] for e0 in starts])
+                continue
+            if claim is not None and not claim(f"t{c0:04d}"):
+                if not is_worker_store:
+                    deferred[c0] = keys
+                _claimed_done.add(c0)
+                continue
+            _claimed_done.add(c0)
+            did_round_any = True
+
             _ps = prof.start("experts.tap")
             if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None and not rec_calls.has_tail_calls:
                 eres = rec_calls.extract_subset(es_tap, dev, cached_hall=cached_hall)
-                if qi == len(tap_plans) - 1:
+                if qi == len(queue) and not deferred:
                     rec_calls.release_device_cache()
                 tap = None
             else:
@@ -1016,7 +1098,7 @@ def round_experts_multi(
                 for ci, (x, idx, w, *pw) in enumerate(call_cache.iter_calls(stream_src)):
                     q_eff = t_quota if (t_quota is not None and t_start is not None and ci >= t_start) else None
                     tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=q_eff, tail_rows=pw[1] if len(pw) > 1 else None)
-                if qi == len(tap_plans) - 1:
+                if qi == len(queue) and not deferred:
                     call_cache.clear()
                 eres = tap.result()
             fired_st = tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, es_tap)
@@ -1027,7 +1109,18 @@ def round_experts_multi(
             prof.stop(_ps)
 
             chunk_subs_per_out: list[list[dict]] = [[] for _ in range(n_out)]
-            for e0 in range(0, len(es_tap), ctx0.expert_chunk):
+            batch_save_items: list[tuple[str, dict]] = []
+            yielded_mid_chunk = False
+            for sub_idx, (e0, part_key) in enumerate(zip(starts, keys)):
+                if saved[e0] is not None:
+                    for oi in range(n_out):
+                        chunk_subs_per_out[oi].append(saved[e0]["multi_outputs"][oi])
+                    continue
+                if can_yield and sub_idx > 0 and should_yield():
+                    yielded_mid_chunk = True
+                    break
+                if chunks is not None:
+                    chunks.before()
                 pos_sub = list(range(e0, min(len(es_tap), e0 + ctx0.expert_chunk)))
                 es_sub = [es_tap[p] for p in pos_sub]
                 n_sub = len(es_sub)
@@ -1237,18 +1330,48 @@ def round_experts_multi(
 
                     chol_cache.clear()
                     del Wrs, Hrs, uo_shared_by_i, hop_shared_f32_by_i, uo_blk_by_i, meta_e, Hq, R, hb
+                if chunks is not None:
+                    if ctx0.expert_names is not None:
+                        from fitq.format.writer import pack_expert_part
+                        for oi in range(n_out):
+                            pack_expert_part(got_sub_per_out[oi], ctxs[oi].expert_names or ctx0.expert_names)
+                    batch_save_items.append((part_key, {"multi_outputs": got_sub_per_out}))
                 for oi in range(n_out):
                     chunk_subs_per_out[oi].append(got_sub_per_out[oi])
-            for oi in range(n_out):
-                outs_per_out[oi][c0] = chunk_subs_per_out[oi]
+            if chunks is not None and batch_save_items:
+                if len(batch_save_items) > 1 and hasattr(chunks, "save_batch"):
+                    chunks.save_batch(batch_save_items)
+                else:
+                    for pk, pobj in batch_save_items:
+                        chunks.save(pk, pobj)
+            if yielded_mid_chunk:
+                if chunks is not None and hasattr(chunks, "flush"):
+                    chunks.flush()
+                if release_claim is not None:
+                    release_claim(f"t{c0:04d}")
+                del eres
+                yielded_early = True
+                break
+            if not is_worker_store:
+                for oi in range(n_out):
+                    outs_per_out[oi][c0] = chunk_subs_per_out[oi]
             del eres
     finally:
+        if chunks is not None and hasattr(chunks, "flush") and getattr(chunks, "lead", True):
+            chunks.flush()
         route_cache.clear()
         del Ho_shared_dev, Ho_shared_prep, Ho_shared_norm
 
     if stats_acc is not None:
         stats_acc["experts_unique"] = stats_acc.get("experts_unique", 0) + n_unique
         stats_acc["experts_reused"] = stats_acc.get("experts_reused", 0) + n_reused
+    if is_worker_store:
+        if not yielded_early and n_unique > 0:
+            log(
+                f"  {pfx}: worker multi-output experts ({n_out} outputs): "
+                f"{n_unique} matrices quantized, {n_reused} reused via dedup"
+            )
+        return []
     log(
         f"  {pfx}: multi-output experts ({n_out} outputs, {E} experts): "
         f"{n_unique} matrices quantized, {n_reused} reused via dedup"

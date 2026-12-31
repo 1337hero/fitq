@@ -445,19 +445,25 @@ def pack_expert_part(part, names):
 def load_layer_part(path, names, *, mapped=False):
     """Check previously packed expert bytes before admitting a resumed part."""
     part = torch.load(path, map_location="cpu", weights_only=False, mmap=mapped)
-    for rec in part.get("records", ()) if isinstance(part, dict) else ():
-        if not isinstance(rec, PrepackedRecord):
-            continue
-        if names is None or rec.record_name != rec.name:
-            raise HxFormatError(f"{path}: unexpected packed expert record")
-        _check_prepacked_meta(rec, names)
-        if rec.entry.get("kind") != "packed" or rec.entry.get("role") != "experts":
-            raise HxFormatError(f"{path}: invalid packed expert metadata")
-        h = hashlib.sha256()
-        for key in sorted(rec.parts):
-            h.update(_part_view(rec.parts[key]))
-        if h.hexdigest() != rec.sha256:
-            raise HxFormatError(f"{path}: {rec.name}: expert payload sha256 mismatch")
+    sub_parts = (
+        [sub for sub in part["multi_outputs"] if isinstance(sub, dict)]
+        if isinstance(part, dict) and isinstance(part.get("multi_outputs"), list)
+        else ([part] if isinstance(part, dict) else [])
+    )
+    for sub in sub_parts:
+        for rec in sub.get("records", ()):
+            if not isinstance(rec, PrepackedRecord):
+                continue
+            if names is None or rec.record_name != rec.name:
+                raise HxFormatError(f"{path}: unexpected packed expert record")
+            _check_prepacked_meta(rec, names)
+            if rec.entry.get("kind") != "packed" or rec.entry.get("role") != "experts":
+                raise HxFormatError(f"{path}: invalid packed expert metadata")
+            h = hashlib.sha256()
+            for key in sorted(rec.parts):
+                h.update(_part_view(rec.parts[key]))
+            if h.hexdigest() != rec.sha256:
+                raise HxFormatError(f"{path}: {rec.name}: expert payload sha256 mismatch")
     if not mapped:
         from fitq.convert.runtime.atomic import evict_page_cache
         evict_page_cache(path)
