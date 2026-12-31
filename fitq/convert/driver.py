@@ -1028,66 +1028,40 @@ def _main(argv=None):
             store.save("rows", got)
         return got
 
-    def enc_total(name: str) -> dict:
-        return _enc_total_impl(work, name, log=log)
-
+    def enc_total(name: str) -> dict: return _enc_total_impl(work, name, log=log)
     def _dense_shard_n_gpus() -> int:
-        if not a.expert_workers:
-            return 1
-        return max(2, int(a.capture_shards or 1), len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
-
+        return 1 if not a.expert_workers else max(2, int(a.capture_shards or 1), len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
     def _post_dense_shards(layer, l: int, pfx: str, hres: dict, hd, c, store, *, only: set | None = None, stage: int = 0):
-        return _post_dense_shards_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only,
-                                       stage=stage, hsrc=hsrc, n_gpus=_dense_shard_n_gpus())
-
+        return _post_dense_shards_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage, hsrc=hsrc, n_gpus=_dense_shard_n_gpus())
     def _dense_stage_sharded(layer, l: int, pfx: str, hres: dict, hd, c, store, *, only: set | None = None, stage: int = 0):
-        return _dense_stage_sharded_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only,
-                                         stage=stage, hsrc=hsrc, n_gpus=_dense_shard_n_gpus())
-
+        return _dense_stage_sharded_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage, hsrc=hsrc, n_gpus=_dense_shard_n_gpus())
     def dense_part(layer, l: int, hres: dict, hd, c, *, store=None) -> dict:
-        """The dense linears of decoder layer l rounded: the part 'dense' (quantise_layer; --pipeline: a dense task in
-        work_layer; dense `--expert-workers`: intra-layer linear sharding via `store`). hd: the layer's output statistics
-        'dense' dict (or None), c: the LayerCtx (its signs_done decides which sign records the part holds)."""
-        pfx = arch.layer_prefix(l)
-        return dict(zip(("records", "stats", "orig"),
-                        _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
+        return dict(zip(("records", "stats", "orig"), _dense_stage_sharded(layer, l, arch.layer_prefix(l), hres, hd or None, c, store, stage=0)))
+    def dense_part_multi(layer, l: int, hres: dict, hd, ctxs: list, store, *, stats_acc: dict[str, int] | None = None):
+        return _dense_stage_sharded_multi_impl(layer, l, arch.layer_prefix(l), hres, hd or None, ctxs, store, capd=capd, sig=sig, log=log, hsrc=hsrc, n_gpus=_dense_shard_n_gpus(), stats_acc=stats_acc)
 
-    _committer = AsyncLayerCommitter(enabled=(not up_on and not a.worker))
-    atexit.register(_committer.close)
-    _part_saver = AsyncPartSaver(enabled=(not a.worker), thread_prefix="fitq-partsave")
-    atexit.register(_part_saver.close)
+    _committer = AsyncLayerCommitter(enabled=(not up_on and not a.worker)); atexit.register(_committer.close)
+    _part_saver = AsyncPartSaver(enabled=(not a.worker), thread_prefix="fitq-partsave"); atexit.register(_part_saver.close)
 
     def _write_commit(name: str, records: list, stats: dict, orig, orig_experts, use_prepacked: bool) -> None:
         write_and_cleanup_layer_commit(
             name=name, work=work, capd=capd, records=records, stats=stats, orig=orig, orig_experts=orig_experts,
             use_prepacked=use_prepacked, file_names_hdr=file_names_hdr, save_prepacked_fn=_save_prepacked_source,
-            atomic_torch_save_fn=atomic_torch_save, atomic_write_json_fn=atomic_write_json,
-            enc_total_fn=enc_total, drop_spill_fn=drop_spill, round_from=a.round_from,
-            save_orig=False, fingerprint=bool(a.fingerprint), arch_dtype=arch.dtype,
-            low_disk_sig=sig if reuse_chunks else None,
-            shared_expert_store=shared_expert_store,
-        )
+            atomic_torch_save_fn=atomic_torch_save, atomic_write_json_fn=atomic_write_json, enc_total_fn=enc_total,
+            drop_spill_fn=drop_spill, round_from=a.round_from, save_orig=False, fingerprint=bool(a.fingerprint),
+            arch_dtype=arch.dtype, low_disk_sig=sig if reuse_chunks else None, shared_expert_store=shared_expert_store)
 
-    def _commit_layer(name: str, records: list, stats: dict, orig, orig_experts, *,
-                      use_prepacked: bool = True, layer_key: str | None = None,
-                      async_ok: bool = False, on_committed=None) -> int:
-        """Unified commit tail for decoder layers, dense shards, and MTP (supports 1-slot async disk overlap)."""
+    def _commit_layer(name: str, records: list, stats: dict, orig, orig_experts, *, use_prepacked: bool = True,
+                      layer_key: str | None = None, async_ok: bool = False, on_committed=None) -> int:
         nw = sum(math.prod(r.shape) for r in records if isinstance(r, stored))
-        # RAM estimate for the async gate must be BYTES, not elements (see records.stored_record_bytes).
         est_bytes = sum(stored_record_bytes(r) for r in records if isinstance(r, stored))
-
         def _do_write() -> int:
             _write_commit(name, records, stats, orig, orig_experts, use_prepacked)
             return nw
-
         def _on_done(nw_done: int) -> None:
             state["stats"].update(stats)
             state.setdefault("layers", {})[layer_key or name] = LayerStatus.ASSEMBLED.value
-
-        _committer.submit(
-            _do_write, _on_done, on_async_complete=on_committed,
-            est_bytes=int(est_bytes), sync=not (async_ok and use_prepacked),
-        )
+        _committer.submit(_do_write, _on_done, on_async_complete=on_committed, est_bytes=int(est_bytes), sync=not (async_ok and use_prepacked))
         return nw
 
     def _commit_moe_saved(l: int, parts: Path, E: int, I: int, I2: int, D: int, gu_sign_rec, *,
@@ -1095,18 +1069,10 @@ def _main(argv=None):
         commit_moe_layer_parts(
             l=l, parts=parts, dense_man=dense_man, E=E, I=I, I2=I2, D=D, gu_sign_rec=gu_sign_rec,
             tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx, layer_prefix=arch.layer_prefix(l),
-            experts_module=st.experts_module, stored_types=stored, use_prepacked=use_prepacked,
-            async_ok=async_ok, committer=_committer, write_commit_fn=_write_commit, state=state, work=work,
-            hsrc=hsrc, hout_internal=bool(hout_internal), hout_state_fn=hout_state, save_state_fn=save_state,
-            prune_internal_hout_fn=_prune_internal_hout, clock=clock, layers_done_fn=layers_done, log=log,
-        )
-
-    def dense_part_multi(layer, l: int, hres: dict, hd, ctxs: list, store, *, stats_acc: dict[str, int] | None = None):
-        pfx = arch.layer_prefix(l)
-        return _dense_stage_sharded_multi_impl(
-            layer, l, pfx, hres, hd or None, ctxs, store,
-            capd=capd, sig=sig, log=log, hsrc=hsrc, n_gpus=_dense_shard_n_gpus(), stats_acc=stats_acc,
-        )
+            experts_module=st.experts_module, stored_types=stored, use_prepacked=use_prepacked, async_ok=async_ok,
+            committer=_committer, write_commit_fn=_write_commit, state=state, work=work, hsrc=hsrc,
+            hout_internal=bool(hout_internal), hout_state_fn=hout_state, save_state_fn=save_state,
+            prune_internal_hout_fn=_prune_internal_hout, clock=clock, layers_done_fn=layers_done, log=log)
 
     def quantise_layer(l, layer, hres, calls, defer: bool = False, ex=None, *,
                        prior_etap=None, prior_etap_apps: list[int] | None = None,

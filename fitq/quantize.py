@@ -1974,42 +1974,22 @@ def main(argv: list[str] | None = None) -> int:
                     req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
                     if req_loop_b > 0 and not (conv_work_p / "state.json").is_file():
                         from fitq.convert.runtime.stream_budget import effective_looped_disk_scratch_bytes
-
                         eff_disk_b, shm_streams = effective_looped_disk_scratch_bytes(
-                            req_loop_b,
-                            int(stage.get("looped_streams_bytes") or 0),
-                            keep_work=bool(plan.get("keep_work", False)),
-                            low_disk=("--low-disk-noresume" in c_argv_p),
-                        )
+                            req_loop_b, int(stage.get("looped_streams_bytes") or 0),
+                            keep_work=bool(plan.get("keep_work", False)), low_disk=("--low-disk-noresume" in c_argv_p))
                         free_b = _free_disk_bytes(conv_work_p)
                         if free_b is not None and eff_disk_b > 0.95 * free_b:
                             scope = "work/loop (streams in /dev/shm)" if shm_streams else "work/loop + streams"
-                            return _fail_stage(
-                                sname,
-                                f"looped convert requires ~{eff_disk_b / 1e9:.1f} GB scratch disk for {scope} "
-                                f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
-                                f"Point --work to a larger filesystem or reduce --calib-rows.",
-                            )
+                            return _fail_stage(sname, f"looped convert requires ~{eff_disk_b / 1e9:.1f} GB scratch disk for {scope} under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. Point --work to a larger filesystem or reduce --calib-rows.")
                     try:
                         mg = stage.get("multi_gpu")
                         if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                            rc = _run_moe_lead_workers(
-                                stage, plan_map_result_path if has_plan_map else None,
-                                extra_env=ram_env or None,
-                            )
+                            rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None, extra_env=ram_env or None)
                         else:
                             if mg:
                                 kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
-                                print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
-                                      f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
-                            stage_argv = (
-                                _patch_convert_argv_from_plan_map(
-                                    stage["argv"], plan_map_result_path, required=True,
-                                    effort_auto=bool(stage.get("effort_auto", False)),
-                                    head_explicit=bool(stage.get("head_explicit", False)),
-                                )
-                                if has_plan_map else stage["argv"]
-                            )
+                                print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} (H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
+                            stage_argv = (_patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True, effort_auto=bool(stage.get("effort_auto", False)), head_explicit=bool(stage.get("head_explicit", False))) if has_plan_map else stage["argv"])
                             env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
                             rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
                     except QuantizeError as e:
@@ -2018,10 +1998,7 @@ def main(argv: list[str] | None = None) -> int:
                 ev_env = ({**ram_env, **_gpu_env(",".join(gpus))} if len(gpus) > 1 else (dict(single_gpu_env) or None))
                 rc = _run_stage_subprocess(stage["module"], stage["argv"], extra_env=ev_env)
             else:
-                rc = _run_stage_subprocess(
-                    stage["module"], stage["argv"],
-                    extra_env=(dict(single_gpu_env) or None) if sname in ("sensitivity", "sensitivity_personal", "route_stats") else (ram_env or None),
-                )
+                rc = _run_stage_subprocess(stage["module"], stage["argv"], extra_env=(dict(single_gpu_env) or None) if sname in ("sensitivity", "sensitivity_personal", "route_stats") else (ram_env or None))
 
             if rc == 0:
                 state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}
@@ -2046,10 +2023,9 @@ def main(argv: list[str] | None = None) -> int:
                     protected_inputs.append(src)
         protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map, getattr(a, "personalize", None)) if p and not is_hf_stats_repo_spec(p))
         protected_inputs.extend(e["out"] for e in (plan.get("also_out") or ()))
-        if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
-            protected_inputs.append(a.coverage)
-        if a.model_settings and Path(a.model_settings).exists():
-            protected_inputs.append(a.model_settings)
+        for opt_p in (a.coverage if a.coverage not in (None, "none", "auto") else None, a.model_settings):
+            if opt_p and Path(opt_p).exists():
+                protected_inputs.append(opt_p)
         if _is_safe_work_dir_to_delete(work_dir, out_dir, protected_paths=protected_inputs):
             shutil.rmtree(work_dir)
             print(f"[fitq quantize] cleaned up verified work dir {work_dir} (pass --keep-work to retain)", flush=True)
