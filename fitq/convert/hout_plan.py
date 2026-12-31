@@ -203,6 +203,16 @@ class _Rows:
 def _seg_grad_window(arch, n_layers_seg: int, seq_len: int, dev, max_window: int | None = None) -> int:
     """Number of layers in a ``--segment`` backward whose autograd graphs stay live simultaneously (B=1)."""
     m = max(1, int(n_layers_seg))
+    if max_window is None:
+        env_w = os.environ.get("FITQ_SEG_GRAD_WINDOW")
+        if env_w is not None and env_w.strip() != "":
+            try:
+                parsed_w = int(env_w.strip())
+            except ValueError:
+                raise ValueError(f"FITQ_SEG_GRAD_WINDOW must be a positive integer, got {env_w!r}") from None
+            if parsed_w <= 0:
+                raise ValueError(f"FITQ_SEG_GRAD_WINDOW must be a positive integer, got {env_w!r}")
+            max_window = parsed_w
     if max_window is not None:
         return max(1, min(m, int(max_window)))
     d = torch.device(dev)

@@ -49,7 +49,10 @@ def _target_header(target):
     from fitq.format.codes import is_legacy
     p = hx.resolve_weights_path(target)
     if not (p.suffix == hx.FILE_EXT or hx.is_v2_manifest_path(p)) or not p.is_file():
-        raise SystemExit(f"--target {target}: not a FITQ file ({hx.FILE_EXT} / {hx.MANIFEST_NAME}) or model folder")
+        raise SystemExit(
+            f"TARGET {target}: not a local FITQ file ({hx.FILE_EXT} / {hx.MANIFEST_NAME}) or quantized model folder "
+            f"(pass a local quantized FITQ checkpoint folder, not a Hugging Face repo ID)"
+        )
     try:
         _, hdr, text = hx.read_header_text(p)
         size = hx.expected_size(hdr)
@@ -64,10 +67,10 @@ def _target_header(target):
             stored, sig = hx.stored_signature10(text)
             ok = sig == stored and m.get("weights_sha256") == hx.header_weights_sha256(hdr, text)
     except (hx.HxFormatError, ValueError, KeyError) as e:
-        raise SystemExit(f"--target {p}: not a readable FITQ header ({e})") from None
+        raise SystemExit(f"TARGET {p}: not a readable FITQ header ({e})") from None
     if not ok or p.stat().st_size != size:
         raise SystemExit(
-            f"--target {p}: signature / weights_sha256 or size does not match its header (a damaged or partial file)"
+            f"TARGET {p}: signature / weights_sha256 or size does not match its header (a damaged or partial file)"
         )
     return p, hdr, text
 
@@ -87,22 +90,22 @@ def target_identity(target, *, pin_target_weights: bool = False) -> dict:
     t_meta = hdr["meta"]
     if t_meta.get("partial") is not None:
         raise SystemExit(
-            f"--target {p}: target is a partial layer-set file (meta.partial={t_meta['partial']!r}), "
+            f"TARGET {p}: target is a partial layer-set file (meta.partial={t_meta['partial']!r}), "
             f"not a complete model; drafter pairing requires a complete target checkpoint"
         )
     if t_meta.get("trim") is not None:
         raise SystemExit(
-            f"--target {p}: target is a trimmed engine-check file (meta.trim={t_meta['trim']!r}), "
+            f"TARGET {p}: target is a trimmed engine-check file (meta.trim={t_meta['trim']!r}), "
             f"not a complete model; drafter pairing requires a complete target checkpoint"
         )
     model = t_meta.get("model") or {}
     model_type = model.get("model_type")
     config_sha256 = model.get("config_sha256")
     if not isinstance(model_type, str) or not model_type:
-        raise SystemExit(f"--target {p}: meta.model.model_type is missing (required by SPEC §4.2.4)")
+        raise SystemExit(f"TARGET {p}: meta.model.model_type is missing (required by SPEC §4.2.4)")
     if not isinstance(config_sha256, str) or not _HEX64_RE.match(config_sha256):
         raise SystemExit(
-            f"--target {p}: meta.model.config_sha256 is missing or not 64 lowercase hex digits (required by SPEC §4.2.4)"
+            f"TARGET {p}: meta.model.config_sha256 is missing or not 64 lowercase hex digits (required by SPEC §4.2.4)"
         )
     ident: dict[str, str] = {"model_type": model_type, "config_sha256": config_sha256}
     if pin_target_weights:
@@ -639,7 +642,7 @@ def parser() -> argparse.ArgumentParser:
     g_core.add_argument("model_pos", nargs="?", default=None, metavar="SRC",
                         help="Drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
     g_core.add_argument("target_pos", nargs="?", default=None, metavar="TARGET",
-                        help="Target FITQ 2.0 model folder this drafter pairs with")
+                        help="Local quantized FITQ 2.0 model folder (containing fitq_manifest.json) or .fitq file this drafter pairs with (not a Hugging Face repo ID)")
     g_core.add_argument("out_pos", nargs="?", default=None, metavar="OUT",
                         help="Output FITQ 2.0 drafter folder")
     g_core.add_argument("--model", default=None, help=argparse.SUPPRESS)

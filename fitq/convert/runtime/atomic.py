@@ -3,6 +3,7 @@
 """Shared atomic file-writing helpers (per-PID .tmp + os.replace) for metadata and checkpoints."""
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
@@ -52,6 +53,33 @@ def evict_page_cache(path: str | Path, *, sync: bool = False) -> bool:
 
 def _tmp_path(path: Path) -> Path:
     return path.with_name(f"{path.name}.{os.getpid()}.tmp")
+
+
+# Errnos signalling "this filesystem cannot hardlink" (exFAT, some FUSE/network mounts)
+NO_HARDLINK_ERRNOS = frozenset({
+    e for _name in ("EPERM", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (e := getattr(errno, _name, None)) is not None
+})
+
+
+def publish_new(tmp: Path, path: Path) -> bool:
+    """Publish ``tmp`` at ``path`` with create-if-absent semantics.
+
+    Prefers ``os.link`` (atomic create-if-absent). Filesystems without hardlink support
+    (exFAT, some FUSE mounts) raise EPERM/EOPNOTSUPP/ENOTSUP/ENOSYS from ``os.link``;
+    there, fall back to an exists-check + ``os.replace`` (atomic on POSIX). Returns True
+    when the rename fallback published, False when the hardlink path published.
+    """
+    try:
+        os.link(tmp, path)
+        return False
+    except OSError as e:
+        if e.errno not in NO_HARDLINK_ERRNOS:
+            raise
+        if path.exists():
+            raise FileExistsError(errno.EEXIST, "Destination exists", str(path)) from None
+        os.replace(tmp, path)
+        return True
 
 
 def atomic_write_bytes(path: str | Path, data: bytes | bytearray | memoryview) -> Path:

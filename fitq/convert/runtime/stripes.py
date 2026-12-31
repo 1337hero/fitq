@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 
-from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.atomic import atomic_write_json, publish_new
 
 
 def plan(directory, name, shape, codec, paths, ranges):
@@ -22,7 +22,7 @@ def plan(directory, name, shape, codec, paths, ranges):
     tmp.write_bytes(data)
     try:
         try:
-            os.link(tmp, directory / "plan.json")
+            publish_new(tmp, directory / "plan.json")
         except FileExistsError:
             if (directory / "plan.json").read_bytes() != data:
                 raise ValueError(f"{name}: stripe plan or backing changed, refusing partial reuse")

@@ -14,6 +14,8 @@ from pathlib import Path
 
 import torch
 
+from fitq.convert.runtime.atomic import evict_page_cache, publish_new
+
 
 # ----------------------------------------------------------------------------------------------------------------------
 # host storage of the streams
@@ -309,8 +311,6 @@ def gpu_pcie_root_group(dev: int = 0) -> str:
         return _PCIE_ROOT_CACHE
     root = ""
     try:
-        import torch
-
         if torch.cuda.is_available():
             p = torch.cuda.get_device_properties(int(dev))
             dom = int(getattr(p, "pci_domain_id", 0))
@@ -418,13 +418,15 @@ def same_obj(x, y) -> bool:
 def save_part(path: Path, obj) -> str:
     """A part saved by one of possibly several processes: written to a tmp name of this process, then linked in only
     if the part does not exist yet (os.link: create-if-absent, atomic), so a part once there is never replaced while
-    the lead may be reading it. 'saved' | 'same' (another process saved it first, same content: this copy dropped) |
-    'conflict' (saved first with DIFFERENT content: the first one stays; <path>.conflict.json records it)."""
+    the lead may be reading it. On filesystems without hardlink support (exFAT, some FUSE mounts) the publish falls
+    back to an atomic os.replace guarded by the same exists-check. 'saved' | 'same' (another process saved it first,
+    same content: this copy dropped) | 'conflict' (saved first with DIFFERENT content: the first one stays;
+    <path>.conflict.json records it)."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         torch.save(obj, tmp)
         try:
-            os.link(tmp, path)
+            publish_new(tmp, path)
         except FileExistsError:
             tmp.unlink(missing_ok=True)
             if same_obj(obj, torch.load(path, map_location="cpu", weights_only=False)):
@@ -434,7 +436,6 @@ def save_part(path: Path, obj) -> str:
                                        {"host": platform.node(), "pid": os.getpid()}}))
             return "conflict"
         tmp.unlink(missing_ok=True)
-        from fitq.convert.runtime.atomic import evict_page_cache
         evict_page_cache(path, sync=True)
         return "saved"
     except BaseException:

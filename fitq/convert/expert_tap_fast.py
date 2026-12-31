@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from fitq.convert import expert_fired
 from fitq.convert.expert_upload import expert_to_device
+from fitq.convert.runtime.atomic import publish_new
 from fitq.convert.syrk import _TRITON_OK, syrk_gram, syrk_mode, triton_syrk, _use_triton_for
 
 if _TRITON_OK:
@@ -319,7 +320,10 @@ def try_load_shared_hall(path: Path | None, D: int, device: torch.device) -> tor
 
 
 def save_shared_hall(path: Path | None, hall: torch.Tensor) -> None:
-    """Atomically publish layer-shared ``Hall`` ``[D, D]`` FP32 tensor (create-if-absent, safe under concurrency)."""
+    """Atomically publish layer-shared ``Hall`` ``[D, D]`` FP32 tensor (create-if-absent, safe under concurrency).
+
+    Falls back to ``os.replace`` on filesystems without hardlink support (exFAT, some FUSE mounts).
+    """
     if path is None or path.exists():
         return
     try:
@@ -327,7 +331,7 @@ def save_shared_hall(path: Path | None, hall: torch.Tensor) -> None:
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         torch.save(hall.detach().to(device="cpu", dtype=torch.float32), tmp)
         try:
-            os.link(tmp, path)
+            publish_new(tmp, path)
         except FileExistsError:
             pass
         finally:

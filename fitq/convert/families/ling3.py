@@ -33,16 +33,47 @@ def _swiglu_limit(limits, index):
     return limits[index] or 0
 
 
-def _delta(q, k, v, decay, beta):
-    """Differentiable KDA recurrence. State axes are key channel, value channel."""
-    state = q.new_zeros((q.size(0), q.size(2), q.size(3), v.size(-1)))
+_DELTA_CKPT_CHUNK = 64
+
+
+def _delta_chunk(state, q_c, k_c, v_c, d_c, b_c):
     rows = []
-    for qt, kt, vt, dt, bt in zip(*(t.unbind(1) for t in (q, k, v, decay, beta))):
+    for qt, kt, vt, dt, bt in zip(*(t.unbind(1) for t in (q_c, k_c, v_c, d_c, b_c))):
         state = state * dt.unsqueeze(-1)
         error = vt - (kt.unsqueeze(-2) @ state).squeeze(-2)
         state = state + kt.unsqueeze(-1) * (bt.unsqueeze(-1) * error).unsqueeze(-2)
         rows.append((qt.unsqueeze(-2) @ state).squeeze(-2))
-    return torch.stack(rows, 1) * q.size(-1) ** -0.5
+    return torch.stack(rows, 1), state
+
+
+def _delta(q, k, v, decay, beta):
+    """Differentiable KDA recurrence. State axes are key channel, value channel."""
+    state = q.new_zeros((q.size(0), q.size(2), q.size(3), v.size(-1)))
+    seq_len = q.size(1)
+    if torch.is_grad_enabled() and seq_len > _DELTA_CKPT_CHUNK and any(
+        t.requires_grad for t in (q, k, v, decay, beta)
+    ):
+        from torch.utils.checkpoint import checkpoint
+
+        chunks = []
+        for start in range(0, seq_len, _DELTA_CKPT_CHUNK):
+            end = min(start + _DELTA_CKPT_CHUNK, seq_len)
+            out_c, state = checkpoint(
+                _delta_chunk,
+                state,
+                q[:, start:end],
+                k[:, start:end],
+                v[:, start:end],
+                decay[:, start:end],
+                beta[:, start:end],
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
+            chunks.append(out_c)
+        out = torch.cat(chunks, 1)
+    else:
+        out, _ = _delta_chunk(state, q, k, v, decay, beta)
+    return out * q.size(-1) ** -0.5
 
 
 class KDA(nn.Module):

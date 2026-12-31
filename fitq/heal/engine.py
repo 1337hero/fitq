@@ -274,19 +274,49 @@ def plan_vram_config(
     # Estimate per-layer saved activation bytes per row (attention/GDN states, shared+routed MLP, FP32 norms/softmax)
     if is_moe:
         act_elems_per_tok = (10 * D) + top_k * (2 * I_moe + I_moe + D) + (3 * I_dense)
-        act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 3.0)
+        fwd_act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 3.0)
     else:
         act_elems_per_tok = (8 * D) + (2 * I_dense + I_dense + D)
-        act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 1.8)
+        fwd_act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 1.8)
+
+    # Recurrent-state autograd retention for KDA (Ling-3) and asymmetric PyTorch-fallback GDN layers
+    recurrent_per_layer_per_row = 0
+    if tc.get("kda_lower_bound") is not None:
+        n_h_kda = int(tc.get("num_attention_heads") or 0)
+        hd_kda = int(tc.get("head_dim") or (D // max(1, n_h_kda)))
+        if n_h_kda > 0 and hd_kda > 0:
+            # Chunk-checkpointed KDA saves (seq_len / 64) boundary states + 64 active chunk steps (~2x autograd)
+            recurrent_per_layer_per_row += (
+                (max(1, seq_len // 64) + min(seq_len, 64)) * n_h_kda * hd_kda * hd_kda * 4 * 2
+            )
+    n_kh_gdn = tc.get("linear_num_key_heads")
+    n_vh_gdn = tc.get("linear_num_value_heads")
+    if (
+        n_kh_gdn is not None
+        and n_vh_gdn is not None
+        and not isinstance(n_kh_gdn, bool)
+        and not isinstance(n_vh_gdn, bool)
+    ):
+        try:
+            kh_i, vh_i = int(n_kh_gdn), int(n_vh_gdn)
+        except (TypeError, ValueError):
+            kh_i, vh_i = 0, 0
+        if kh_i > 0 and vh_i > 0 and kh_i != vh_i:
+            dk_gdn = int(tc.get("linear_key_head_dim") or 128)
+            dv_gdn = int(tc.get("linear_value_head_dim") or dk_gdn)
+            recurrent_per_layer_per_row += (
+                max(1, seq_len // 64) * max(kh_i, vh_i) * (dk_gdn * dv_gdn + 64 * 64 * 8) * 4 * 2
+            )
+    act_per_layer_per_row = fwd_act_per_layer_per_row + recurrent_per_layer_per_row
 
     if offload_q or stream_packed:
         micro_bs = max(1, min(int(cfg.micro_bs), int(local_batch_rows))) if cfg.micro_bs is not None else 1
         if cfg.eval_bs is not None:
             eval_bs = max(1, int(cfg.eval_bs))
         elif stream_packed and device.type == "cuda":
-            # Inference-only eval_val only holds one active layer's activations + streaming chunk;
+            # Inference-only eval_val only holds one active layer's activations + streaming chunk (no autograd state);
             # batching eval rows cuts full-model disk streaming passes proportionally on high-VRAM GPUs.
-            per_eval_row_b = max(1 << 30, int(act_per_layer_per_row * 2))
+            per_eval_row_b = max(1 << 30, int(fwd_act_per_layer_per_row * 2))
             eval_headroom_b = max(0, int(free_b) - (20 << 30))
             eval_bs = max(1, min(6, eval_headroom_b // per_eval_row_b))
         else:
@@ -307,6 +337,10 @@ def plan_vram_config(
                 micro_bs = 2
             else:
                 micro_bs = 1
+            # Step micro_bs down if even a single active layer exceeds single-layer activation headroom (e.g. heavy KDA/GDN)
+            min_act_budget = max(1, headroom_b - (6 << 30))
+            while micro_bs > 1 and (act_per_layer_per_row * micro_bs) > min_act_budget:
+                micro_bs = max(1, micro_bs // 2)
 
         if cfg.ckpt_every is not None:
             ckpt_every = int(cfg.ckpt_every)
@@ -1654,6 +1688,9 @@ def heal_checkpoint(
     t_total0 = time.time()
     eff_cfg = cfg or HealConfig()
     orig_p = Path(orig_dir)
+    if not orig_p.is_dir():
+        from fitq.plan import resolve_model_dir
+        orig_p = resolve_model_dir(orig_dir)
     quant_p = Path(quant_dir)
     work_p = Path(work_dir) if work_dir is not None else (
         (Path(out_dir).with_suffix(".heal_work") if out_dir is not None else quant_p.with_suffix(".heal_work"))

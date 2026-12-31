@@ -599,8 +599,29 @@ def reference_gdn_reserve(arch) -> int:
     """Extra live graph memory when the loaded model uses the PyTorch recurrence."""
     tc = getattr(arch, "tc", None)
     cfg = tc if isinstance(tc, dict) else getattr(tc, "__dict__", {})
+    if isinstance(cfg, dict):
+        for sub_k in ("text_config", "llm_config", "language_config"):
+            sub = cfg.get(sub_k)
+            if isinstance(sub, dict):
+                cfg = sub
+                break
     if not has_linear_attention_layers(getattr(arch, "st", None), cfg):
         return 0
+    # Fast Triton GDN requires equal Q/K/V head counts (gdn_fast._can_use_fast_chunk_gdn);
+    # asymmetric key/value head counts fall back to the memory-heavy PyTorch recurrence at runtime.
+    n_kh = cfg.get("linear_num_key_heads")
+    n_vh = cfg.get("linear_num_value_heads")
+    if (
+        n_kh is not None
+        and n_vh is not None
+        and not isinstance(n_kh, bool)
+        and not isinstance(n_vh, bool)
+    ):
+        try:
+            if int(n_kh) > 0 and int(n_vh) > 0 and int(n_kh) != int(n_vh):
+                return _REFERENCE_GDN_RESERVE
+        except (TypeError, ValueError):
+            pass
     from fitq.convert.runtime.gdn_fast import fast_gdn_enabled
 
     module = getattr(arch, "M", None)

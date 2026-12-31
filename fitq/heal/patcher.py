@@ -345,10 +345,13 @@ def patch_fitq2_srow(
                 shutil.copy2(child, stage_dir / child.name)
         out_root = target_p
 
-    # In in_place mode, link index.json into stage_dir so verify_target validates the staged folder completely
+    # In in_place mode, link (or copy on non-hardlink filesystems) index.json into stage_dir so verify_target validates completely
     src_idx = src_folder / idx_name
     if in_place and src_idx.is_file():
-        os.link(src_idx, stage_dir / idx_name)
+        try:
+            os.link(src_idx, stage_dir / idx_name)
+        except OSError:
+            _copy_file_stream(src_idx, stage_dir / idx_name)
 
     keep_backup_for_recovery = False
     try:
@@ -391,7 +394,10 @@ def patch_fitq2_srow(
                 dst_total_bytes += got_sz
                 staged_shards.append((dst_sp, out_root / sm["file"], si))
             else:
-                os.link(src_sp, dst_sp)
+                try:
+                    os.link(src_sp, dst_sp)
+                except OSError:
+                    _copy_file_stream(src_sp, dst_sp)
                 dst_total_bytes += src_sz
 
         # Build updated fitq_manifest.json with fresh shard sha256s, tensor_sha256, weights_sha256, signature

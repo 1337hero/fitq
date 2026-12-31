@@ -67,7 +67,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     g_core = p.add_argument_group("Everyday Options")
-    g_core.add_argument("orig", help="Original unquantized Hugging Face model directory (or FITQ checkpoint directory with --revert)")
+    g_core.add_argument("orig", help="Original unquantized Hugging Face model directory or repo ID (or FITQ checkpoint directory with --revert)")
     g_core.add_argument("quant", nargs="?", default=None, help="Input FITQ 2.0 model directory (optional with --revert)")
     g_core.add_argument("-o", "--out", default=None, help="Output directory for healed checkpoint (default: <quant>-healed)")
     g_core.add_argument("--in-place", action="store_true", help="Patch the input checkpoint in place after full verification")
@@ -255,6 +255,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
+    if not Path(a.quant).exists():
+        print(f"fitq heal: quant checkpoint {a.quant!r} does not exist", file=sys.stderr)
+        return 2
+
+    from fitq.plan import PlanError, resolve_model_dir
+
+    try:
+        orig_dir = resolve_model_dir(a.orig)
+    except PlanError as exc:
+        print(f"fitq heal: {exc}", file=sys.stderr)
+        return 2
+    if not (orig_dir / "config.json").is_file():
+        print(
+            f"fitq heal: orig {a.orig!r} (resolved to {orig_dir}) is not a Hugging Face model directory "
+            f"(missing config.json); pass a local model folder or a Hugging Face repo ID",
+            file=sys.stderr,
+        )
+        return 2
+
     from fitq.heal.engine import HealConfig, heal_checkpoint
 
     cfg = HealConfig(
@@ -309,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
         res = heal_checkpoint(
-            a.orig,
+            orig_dir,
             a.quant,
             out_dir=a.out,
             in_place=bool(a.in_place),
