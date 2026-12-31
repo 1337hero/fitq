@@ -223,8 +223,9 @@ class AutoMapError(ValueError):
     """Hard refusal when auto width-map generation cannot satisfy the requested target."""
 
 
-def resolve_drafter_mode(raw: str | None, st, has_drafter: bool, *, code: str | None = None) -> str:
-    """Return how the built-in drafter is stored for a ``--drafter`` / ``--mtp`` value (``code``: ``--mtp-code``).
+def resolve_drafter_mode(raw: str | None, st, has_drafter: bool, *, code: str | None = None, experts: str | None = None) -> str:
+    """Return how the built-in drafter is stored for a ``--drafter`` / ``--mtp`` value (``code``: ``--mtp-code``,
+    ``experts``: ``--mtp-experts``).
 
     Model settings without a drafting pass (``architecture.drafting``) can't calibrate the drafter. There it is kept
     ``exact`` (the default) or omitted, and every other value is refused.
@@ -232,8 +233,9 @@ def resolve_drafter_mode(raw: str | None, st, has_drafter: bool, *, code: str | 
     mode = normalize_drafter_mode(raw)
     if not has_drafter or st is None or st.drafting is not None:
         return rules.DRAFTER_DEFAULT if mode == "keep" else mode
-    if code is not None or mode not in ("keep", "exact", "omit"):
-        flag = f"--mtp-code {code}" if code is not None else f"--drafter {mode}"
+    flag = (f"--mtp-code {code}" if code is not None else f"--drafter {mode}" if mode not in ("keep", "exact", "omit")
+            else f"--mtp-experts {experts}" if experts is not None else None)
+    if flag is not None:
         raise AutoMapError(
             f"{flag}: FITQ can't quantize the built-in drafter of {st.name} (its model settings have no drafting "
             f"pass); use --drafter exact (default) or --drafter omit"
@@ -573,13 +575,16 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
 def exact_stored_bytes(name: str, tensors: dict[str, dict]) -> float:
     """Bytes ``convert`` writes for the source tensor ``name`` when it is kept ``exact``.
 
-    A block-scaled weight (FP8 / FP4 with a scale tensor) is decoded and written as BF16, without its scales. Every
-    other tensor keeps its source dtype.
+    A block-scaled weight (FP8 / FP4 with a scale tensor) is written as shipped, with its scale (FORMAT.md 1.3.1); a
+    stack of matrices or an NVFP4 weight is written as BF16. Every other tensor keeps its source dtype.
     """
     from fitq.format.blockfp import block_scale_name
 
     shape, dtype = tensors[name]["shape"], tensors[name]["dtype"]
-    if block_scale_name(name, tensors) is not None:
+    scale = block_scale_name(name, tensors)
+    if scale is not None and len(shape) == 2 and tensors[scale]["dtype"] != "F8_E4M3":
+        return float(sum(mem.tensor_storage_bytes(tensors[k]["shape"], "exact", dtype=tensors[k]["dtype"]) for k in (name, scale)))
+    if scale is not None:
         shape, dtype = _effective_weight_shape(name, shape, dtype, tensors), "BF16"
     return float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
 

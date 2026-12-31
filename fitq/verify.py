@@ -40,6 +40,7 @@ from fitq.budget import memory as mem
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.runtime.atomic import atomic_write_text
 from fitq.convert.settings import tp_spec_for_checkpoint
+from fitq.format import block_float
 from fitq.format import codes as fitq_codes
 from fitq.format import header as hx
 from fitq.format import reader as hx_reader
@@ -497,6 +498,14 @@ def verify_target(
             f"meta.trim: trimmed engine-check checkpoint ({meta['trim']!r}) is not a complete model"
         )
 
+    try:
+        block_float.check(tensors, meta, str(fitq_path))
+        block_scales = block_float.scales(tensors)
+    except (hx.HxFormatError, KeyError, TypeError) as e:
+        errors.append(f"block-scaled exact records: {e}")
+        block_scales = {}
+    block_weights = set(block_scales.values())
+
     names_obj: hx.Names | None = None
     try:
         names_obj = hx.Names.of_meta(meta)
@@ -717,6 +726,7 @@ def verify_target(
         t_scales = 0
         has_nan_inf = False
         has_zero = False
+        top: float | None = None   # largest stored element / scale of a block-scaled exact record
         rec_e = tensors[name]
         with memoryview(mm_buf) as mv:
             for pname, abs_start, nbytes, is_scale in part_list:
@@ -759,6 +769,15 @@ def verify_target(
                         if any((arr_b[i:i+(1 << 20)] > 1).any() for i in range(0, nbytes, 1 << 20)):
                             t_errors.append(f"tensor {name!r}: BOOL exact tensor contains byte > 1")
                         del arr_b
+                    elif pname == "data" and (name in block_scales or name in block_weights):
+                        fmt = (rec_e.get(block_float.KEY) or {}).get("format")
+                        try:
+                            top = block_float.largest(rec_e["dtype"], np.frombuffer(buf, dtype=np.uint8), fmt)
+                        except ValueError as exc:   # not a whole number of scales
+                            t_errors.append(f"tensor {name!r}: block-scaled data of {len(buf)} B is not {rec_e['dtype']}: {exc}")
+                        else:
+                            if not math.isfinite(top):
+                                t_errors.append(f"tensor {name!r}: a block-scaled {'element' if fmt else 'scale'} is not finite")
                     elif _kind == "packedrow" and pname == "streams":
                         sh_e = rec_e.get("shape") or []
                         cname_e = rec_e.get("code")
@@ -794,7 +813,7 @@ def verify_target(
                     f"tensor {name!r}: payload SHA-256 mismatch "
                     f"(computed {got_sha[:16]} != manifest {str(want_tsha)[:16]})"
                 )
-        return name, t_errors, t_scales, has_nan_inf, has_zero, checked
+        return name, t_errors, t_scales, has_nan_inf, has_zero, checked, top
 
     def _verify_mmap_file(
         target_p: Path,
@@ -893,9 +912,10 @@ def verify_target(
             errors.extend(s_gaps)
             results.extend(s_res)
 
+    block_top: dict[str, float] = {}
     if results:
         results.sort(key=lambda r: r[0])
-        for name, t_errors, t_scales, has_nan_inf, has_zero, checked in results:
+        for name, t_errors, t_scales, has_nan_inf, has_zero, checked, top in results:
             errors.extend(t_errors)
             scales_checked += t_scales
             if has_nan_inf:
@@ -904,6 +924,17 @@ def verify_target(
                 zero_scales.append(name)
             if checked:
                 payloads_checked += 1
+            if top is not None:
+                block_top[name] = top
+
+    for s_name, w_name in block_scales.items():
+        top = block_top.get(s_name, 0.0) * block_top.get(w_name, 0.0)
+        if math.isfinite(top) and top >= float(np.finfo(np.float32).max):   # the two maxima need not meet
+            try:
+                with hx_reader.HxFile(fitq_path) as f_bf:
+                    f_bf.exact_tensor(w_name)
+            except (hx.HxFormatError, OSError) as e:
+                errors.append(f"tensor {w_name!r}: {e}")
 
     if nan_inf_scales:
         sample = ", ".join(nan_inf_scales[:5])
