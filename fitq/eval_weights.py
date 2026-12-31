@@ -34,6 +34,14 @@ from fitq.convert.runner import (
     build_ckpt_local_inv,
     candidate_param_keys,
 )
+from fitq.eval_hidden import (
+    _CompactHiddenBuffer,  # noqa: F401
+    _batch_active_widths,  # noqa: F401
+    _hidden_buffer,
+    _should_compact_hidden,  # noqa: F401
+    _write_hidden,  # noqa: F401
+    _write_hidden_slice,
+)
 from fitq.eval_text import EvalError
 from fitq.format import block_float
 from fitq.format.container import HxFile
@@ -578,7 +586,30 @@ def _apply_hx_layer(
     tx_names = {str(m) for m, _ in tx_rules}
     layer_re = re.compile(rf"(?:^|\.)layers\.{int(layer_idx)}\.(.+)$") if layer_pfx is None else None
     scales = block_float.scales(getattr(hx, "tensors", None) or {}, skipped_set)   # hx.weight() has them applied
-    for tname in sorted(getattr(hx, "tensors", ()) or ()):
+    if isinstance(hx, HxFile):
+        ex_idx = getattr(hx, "_eval_exact_by_layer", None)
+        if ex_idx is None:
+            ex_idx = {}
+            for tn_all in sorted(hx.tensors):
+                ent_all = hx.tensors[tn_all]
+                if ent_all.get("kind") != "exact":
+                    continue
+                if str(ent_all.get("role", "")) in _EXACT_SKIP_ROLES:
+                    continue
+                raw_layer = ent_all.get("layer")
+                key_layer = (
+                    raw_layer
+                    if (isinstance(raw_layer, int) and not isinstance(raw_layer, bool) and raw_layer >= 0)
+                    else None
+                )
+                ex_idx.setdefault(key_layer, []).append(tn_all)
+            hx._eval_exact_by_layer = ex_idx
+        cand_exact_names = ex_idx.get(int(layer_idx), ())
+        if layer_pfx is not None and None in ex_idx:
+            cand_exact_names = sorted((*cand_exact_names, *ex_idx[None]))
+    else:
+        cand_exact_names = sorted(getattr(hx, "tensors", ()) or ())
+    for tname in cand_exact_names:
         if tname in applied_tnames or tname in skipped_set or tname in scales:
             continue
         ent_ex = hx.tensors[tname]
@@ -976,22 +1007,6 @@ class _MoECaptureAbort(BaseException):
     """Lightweight control-flow sentinel aborting pre-MoE capture right at ``ex_mod.forward``."""
 
 
-def _hidden_buffer(n, width, sample, device, lengths):
-    """Leave unwritten padding on shared zero pages for large host rectangles."""
-    import mmap
-    import sys
-
-    shape = (n, width, *sample.shape[2:])
-    if torch.device(device).type == "cpu" and lengths is not None and sys.platform == "linux":
-        import math
-        size = math.prod(shape) * sample.element_size()
-        if size >= 16 << 20 and any(length < width for length in lengths):
-            # frombuffer keeps the mapping alive, including through tensor views.
-            pages = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-            return torch.frombuffer(pages, dtype=sample.dtype).view(shape)
-    return torch.zeros(shape, dtype=sample.dtype, device=device)
-
-
 def _superbatch_vram_budget_bytes(dev: torch.device, *, free_vram_override: int | None = None) -> int:
     """VRAM budget for super-batched offloaded-MoE eval (keeps inputs + FP32 outputs safely bounded)."""
     if dev.type != "cuda":
@@ -1146,12 +1161,12 @@ def run_offloaded_moe_superbatched_layer(
                         out = h_buf
                     else:
                         try:
-                            out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
+                            out = _hidden_buffer(n, s_max, yb, store_dev, row_lens, batch_size=cur_bs, compact=True)
                         except torch.cuda.OutOfMemoryError:
                             store_dev = torch.device("cpu")
                             torch.cuda.empty_cache()
-                            out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
-                _write_hidden(arch, layer_idx, app, out[r0:r1, :b_len], yb, out is h_buf and batch_size == 1)
+                            out = _hidden_buffer(n, s_max, yb, store_dev, row_lens, batch_size=cur_bs, compact=True)
+                _write_hidden_slice(arch, layer_idx, app, out, r0, r1, b_len, yb, out is h_buf and batch_size == 1)
                 del yb
             del routed_outs
             i = j_cur
@@ -1660,20 +1675,6 @@ def _teacher_head(arch, teacher, quant, chunk, *, available=None):
         return teacher.float()
     except torch.cuda.OutOfMemoryError:
         return teacher
-
-
-def _write_hidden(arch, layer, app, dst, src, in_place):
-    if (in_place and dst.device.type == "cpu" and dst.shape == src.shape and dst.dtype == src.dtype
-            and len(dst) == 1 and getattr(arch, "compact_history_slots", False)):
-        step = layer if app is None else app
-        if (arch.schedule[step][0] == layer and layer % arch.block and layer != getattr(arch, "loop", (-1,))[0]):
-            before, after = arch.history_refs(step), arch.history_refs(step+1)
-            before.pop("h")
-            after.pop("h")
-            if before == after:
-                arch.history_out(dst).copy_(arch.history_out(src))
-                return
-    dst.copy_(src)
 
 
 class _BatchLookup:

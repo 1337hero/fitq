@@ -22,6 +22,7 @@ from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
 from fitq.convert.mapped_rows import gather_mapped_rows
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info, mm_f32
+from fitq.convert.runtime.grouped_gemm_triton import grouped_mlp_eval_or_torch
 
 _ROUTER_OK: dict = {}
 
@@ -865,11 +866,12 @@ def offloaded_experts_forward(
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             tok_c = tok[s0:s1]
             x_c = hidden_states.index_select(0, tok_c)
-            gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
-            h_c = apply_expert_gate(ex, gu_out)
-            y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c) * wts[s0:s1, None]
+            y_c = grouped_mlp_eval_or_torch(
+                x_c, gu_c, dn_c, counts_t[c0:c1], offs_c, lambda gu: apply_expert_gate(ex, gu),
+                counts_list=counts[c0:c1],
+            ) * wts[s0:s1, None]
             buf.index_copy_(0, order[s0:s1], y_c.float())
-            del gu_c, dn_c, offs_c, x_c, gu_out, h_c, y_c
+            del gu_c, dn_c, offs_c, x_c, y_c
         out = buf.view(T, K, hidden_states.shape[-1]).sum(dim=1)
         return out.to(hidden_states.dtype)
 
@@ -944,13 +946,11 @@ def dispatch_grouped_experts(
         counts_t = torch.bincount(flat, minlength=ex.num_experts)[: ex.num_experts]
         offs = torch.cumsum(counts_t, 0).to(torch.int32)
         x = _DetTokenGatherFn.apply(hidden_states, tok, order, T, K) if torch.is_grad_enabled() else hidden_states.index_select(0, tok)
-        gu = F.grouped_mm(x, ex.gate_up_proj.transpose(-2, -1), offs=offs)
-        h = apply_expert_gate(ex, gu)
-        del gu
         tap_hook = getattr(ex, "_fitq_online_tap_hook", None)
-        if tap_hook is not None:
-            tap_hook(hidden_states, x, h, tok, wts, counts_t, offs)
-        y_raw = F.grouped_mm(h, ex.down_proj.transpose(-2, -1), offs=offs)
+        y_raw = grouped_mlp_eval_or_torch(
+            x, ex.gate_up_proj, ex.down_proj, counts_t, offs, lambda gu: apply_expert_gate(ex, gu),
+            tap_hook=(lambda x_, h_: tap_hook(hidden_states, x_, h_, tok, wts, counts_t, offs)) if tap_hook is not None else None,
+        )
         y = (y_raw.float() * wts[:, None].float()) if torch.is_grad_enabled() else (y_raw * wts[:, None])
         out = _deterministic_scatter_sum(y, order, T, K, hidden_states.shape[-1])
         return out.to(hidden_states.dtype)
@@ -1046,6 +1046,7 @@ def offloaded_experts_batch_forward(
             "h": h_d,
             "order": order,
             "counts_t": counts_t,
+            "counts": counts,
             "offs_all": offs_all,
             "tok": tok,
             "wts": wts,
@@ -1061,8 +1062,6 @@ def offloaded_experts_batch_forward(
             continue
         gu_c = expert_to_device(ex.gate_up_proj[c0:c1], target_dev, non_blocking=True)
         dn_c = expert_to_device(ex.down_proj[c0:c1], target_dev, non_blocking=True)
-        gu_c_t = gu_c.transpose(-2, -1) if use_gmm else None
-        dn_c_t = dn_c.transpose(-2, -1) if use_gmm else None
         for p in prepared:
             if p is None:
                 continue
@@ -1074,11 +1073,13 @@ def offloaded_experts_batch_forward(
                 offs_c = torch.cumsum(p["counts_t"][c0:c1], 0).to(torch.int32)
                 tok_c = p["tok"][s0_c:s1_c]
                 x_c = p["h"].index_select(0, tok_c)
-                gu_out = F.grouped_mm(x_c, gu_c_t, offs=offs_c)
-                h_c = apply_expert_gate(ex, gu_out)
-                y_c = (F.grouped_mm(h_c, dn_c_t, offs=offs_c) * p["wts"][s0_c:s1_c, None]).float()
+                y_raw_c = grouped_mlp_eval_or_torch(
+                    x_c, gu_c, dn_c, p["counts_t"][c0:c1], offs_c, lambda gu: apply_expert_gate(ex, gu),
+                    counts_list=p["counts"][c0:c1],
+                )
+                y_c = (y_raw_c * p["wts"][s0_c:s1_c, None]).float()
                 p["out"].index_copy_(0, p["order"][s0_c:s1_c], y_c)
-                del offs_c, tok_c, x_c, gu_out, h_c, y_c
+                del offs_c, tok_c, x_c, y_raw_c, y_c
             else:
                 out_r = p["out"]
                 h_r = p["h"]
@@ -1096,7 +1097,7 @@ def offloaded_experts_batch_forward(
                         out_r[s0:s1] = y_e.float() * wts_r[s0:s1].float()[:, None]
                     else:
                         out_r[s0:s1] = y_e * wts_r[s0:s1, None]
-        del gu_c, dn_c, gu_c_t, dn_c_t
+        del gu_c, dn_c
 
     for r_i, p in enumerate(prepared):
         if p is not None:
