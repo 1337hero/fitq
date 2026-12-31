@@ -117,26 +117,44 @@ def run_mtp_stream(
     use_sc = sidecar_store is not None and stream.name in getattr(sidecar_store, "plans", {})
     step_final = len(arch.schedule)
     seq_full = int(stream.ids.shape[1])
-    with (
-        sidecar_store.open_step(stream.name, step_final, row_bs, dev, skip_writers=True)
-        if use_sc
-        else contextlib.nullcontext()
-    ) as step_io:
-        for i in range(0, stream.N, row_bs):
-            rows = slice(i, min(stream.N, i + row_bs))
-            vm_raw = stream.valid_mask[rows] if getattr(stream, "valid_mask", None) is not None else None
-            vm_mtp = (vm_raw[:, :-1] & vm_raw[:, 1:]) if (vm_raw is not None and vm_raw.shape[1] > 1) else vm_raw
-            hooks.valid_mask = vm_mtp
-            hooks.reset_call()
-            if recd is not None:
-                recd.valid_mask = vm_mtp
-            if step_io is not None:
-                sc_in = step_io.next_inputs(seq_full)
-                with arch.bind_sidecar(sc_in, None, seq_full, valid_mask=vm_raw):
-                    h_mtp = arch.mtp_input(stream.h[parity][rows].to(dev))
-            else:
-                h_mtp = arch.mtp_input(stream.h[parity][rows].to(dev))
-            arch.run_mtp(mtp_mod, h_mtp, stream.ids[rows].to(dev))
+
+    def _run_batch(rows: slice, chunk: torch.Tensor, step_io) -> None:
+        vm_raw = stream.valid_mask[rows] if getattr(stream, "valid_mask", None) is not None else None
+        vm_mtp = (vm_raw[:, :-1] & vm_raw[:, 1:]) if (vm_raw is not None and vm_raw.shape[1] > 1) else vm_raw
+        hooks.valid_mask = vm_mtp
+        hooks.reset_call()
+        if recd is not None:
+            recd.valid_mask = vm_mtp
+        if step_io is not None:
+            sc_in = step_io.next_inputs(seq_full)
+            with arch.bind_sidecar(sc_in, None, seq_full, valid_mask=vm_raw):
+                h_mtp = arch.mtp_input(chunk)
+        else:
+            h_mtp = arch.mtp_input(chunk)
+        arch.run_mtp(mtp_mod, h_mtp, stream.ids[rows].to(dev))
+
+    if hasattr(stream, "path") and callable(stream.path):
+        from fitq.convert.runtime.streamio import stream_reader
+
+        with (
+            stream_reader(stream, parity, row_bs, dev, drop=(stream.name == "pool")) as rdr,
+            (
+                sidecar_store.open_step(stream.name, step_final, row_bs, dev, skip_writers=True)
+                if use_sc
+                else contextlib.nullcontext()
+            ) as step_io,
+        ):
+            for i0, i1, chunk, _h in rdr:
+                _run_batch(slice(i0, i1), chunk, step_io)
+    else:
+        with (
+            sidecar_store.open_step(stream.name, step_final, row_bs, dev, skip_writers=True)
+            if use_sc
+            else contextlib.nullcontext()
+        ) as step_io:
+            for i in range(0, stream.N, row_bs):
+                rows = slice(i, min(stream.N, i + row_bs))
+                _run_batch(rows, stream.h[parity][rows].to(dev), step_io)
 
 
 HEAD_HESSIAN_NAME = "head_hessian.pt"
