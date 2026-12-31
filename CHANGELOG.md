@@ -2,6 +2,38 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.6] — 2026-12-31
+
+> **Binary format backward-compatible (`FITQ 2.0`):** Every checkpoint created by `2.0.6` conforms to `FORMAT.md` v2.0. Block-scaled `FP8`/`FP4` tensors kept `exact` (e.g. unquantized drafters/MTP layers) are now stored in their shipped compressed representation alongside their scale companion tensors instead of inflating to `BF16`, cutting exact-drafter storage by up to `3.6×`.
+
+### Format, Exact Preservation & Repair
+- **Keep shipped block-scaled FP8/FP4 exact tensors as shipped (PR `#173`, closes `#169`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Tensors kept `exact` from FP8/MXFP4/NVFP4 source checkpoints now preserve their original dtype and block-scale companion tensors instead of upcasting to `BF16`, with full verifier, reader, and `FORMAT.md` conformance coverage.
+- **Standalone `fitq repair-exact` command (PR `#174`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Rewrites existing FITQ 2.0 checkpoints whose `exact` FP8/FP4 tensors were previously expanded to `BF16`, restoring shipped bytes with fail-closed source verification and atomic shard replacement.
+
+### Performance & Multi-GPU Conversion
+- **Multi-GPU `--also-out` conversion & MoE `fitq plan` estimates:**
+  - Enables multi-GPU worker execution for multi-output (`--also-out`) conversions instead of forcing single-GPU mode (`~2.8×` faster end-to-end on 4 GPUs with 0-bit exact parity across all outputs), hardens resume safety, and tightens MoE resource estimates.
+- **Non-CUDA conversion maths in FP32 (PR `#182`, closes `#170`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00)):**
+  - Runs non-CUDA (Apple Silicon MPS / CPU) conversion math in FP32 instead of emulated BF16 while keeping CUDA execution unchanged.
+- **Skip redundant expert ID expansion & GPU-to-host sync (PR `#112`, thanks [`@linson007`](https://github.com/linson007)):**
+  - Removes redundant `torch.arange(...).unsqueeze(1).expand(...)` and unnecessary host synchronization in MoE expert capture.
+
+### I/O, Memory, Crash-Resume & Bug Fixes
+- **Bounded 256 KiB chunked I/O with `ENOMEM` retry (PR `#181`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Bounds `DiskActSpill`, `atomic_hash_torch_save`, and SHA-256 reads/writes to 256 KiB chunks with `ENOMEM` retry for low-RAM and unified-memory hosts.
+- **Filesystem portability, Ling-3/GDN VRAM & CLI UX (fixes `#187`, `#189`, `#190`, `#191`, thanks [`@shoestringlab`](https://github.com/shoestringlab) and [`@delirious6423`](https://github.com/delirious6423)):**
+  - Adds copy-on-`EPERM`/`EOPNOTSUPP`/`EXDEV` fallback when publishing parts or patching checkpoints on exFAT/FUSE filesystems without hardlink support (`#187`).
+  - Chunk-checkpoints `ling3._delta` and aligns `fitq heal` KDA/GDN VRAM planning (`#189`).
+  - Fixes `reference_gdn_reserve` for asymmetric key/value head counts and exposes `FITQ_SEG_GRAD_WINDOW` (`#190`).
+  - Resolves Hugging Face repo IDs cleanly in `fitq heal` and clarifies `fitq drafter` positional arguments (`#191`).
+- **Crash-resume stream persistence & 0-bit one-sided row-sharding parity:**
+  - Clears `Stream.created[par]` on clean `RowWriter.close()` commit (and committed sharded capture steps) so fresh-run `/dev/shm` streams are always persisted to disk on mid-run `SIGINT` while still skipping empty sparse files on failed resume.
+  - Uses 128-row blocks (`ROW_SHARD_ALIGN`) for 128-aligned one-sided `apply_energy_preserving_srow()` across both serial and batched LDLQ paths, restoring 0-bit exact parity between 1-GPU and multi-GPU row-sharded dense rounding.
+- **Contributor guidelines (`CONTRIBUTING.md`):**
+  - Documents the 4-gate PR review & acceptance process (Product Fit & guideline triage, adversarial diff audit, GPU/CUDA gate, and empirical Track 1/Track 2 proof bars).
+
 ## [2.0.5] — 2026-12-31
 
 > **Binary format unchanged:** Every checkpoint created by `2.0.5` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
