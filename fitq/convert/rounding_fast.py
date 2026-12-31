@@ -655,6 +655,7 @@ def ldlq_multi_batched(
                 float(lo), float(hi), float(f32_min), False,
             )
             if not amb.item():
+                from fitq.convert.dense_row_shard import ROW_SHARD_ALIGN
                 from fitq.convert.trellis import apply_energy_preserving_srow, energy_preserve_srow_enabled
 
                 do_ep = energy_preserve_srow_enabled()
@@ -666,8 +667,10 @@ def ldlq_multi_batched(
                     q_i = Q_out_b[i].contiguous()
                     s_i = s_new_b[i].reshape(qi.s.shape).contiguous()
                     if do_ep:
+                        blk_r_ep = ROW_SHARD_ALIGN if (int(W_refs[i].shape[0]) % ROW_SHARD_ALIGN == 0) else None
                         q_i, s_i = apply_energy_preserving_srow(
-                            W_refs[i], q_i, s_i, H=jobs[i][1], h_is_sym=False, f32_min=float(f32_min),
+                            W_refs[i], q_i, s_i, H=jobs[i][1], h_is_sym=False,
+                            block_rows=blk_r_ep, f32_min=float(f32_min),
                         )
                     qi.s = s_i
                     out_fast.append(q_i)

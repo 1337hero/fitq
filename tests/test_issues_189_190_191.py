@@ -64,6 +64,8 @@ def test_ling3_delta_chunk_checkpoint_reduces_cuda_vram():
 
     def _measure(use_ckpt: bool) -> int:
         torch.cuda.empty_cache()
+        torch.cuda.synchronize(dev)
+        base_mem = int(torch.cuda.memory_allocated(dev))
         torch.cuda.reset_peak_memory_stats(dev)
         q = torch.randn(B, T, H, dk, device=dev, requires_grad=True)
         k = torch.randn(B, T, H, dk, device=dev, requires_grad=True)
@@ -76,7 +78,7 @@ def test_ling3_delta_chunk_checkpoint_reduces_cuda_vram():
             y, _ = ling3._delta_chunk(q.new_zeros((B, H, dk, dv)), q, k, v, d, b)
         y.sum().backward()
         torch.cuda.synchronize(dev)
-        return int(torch.cuda.max_memory_allocated(dev))
+        return max(0, int(torch.cuda.max_memory_allocated(dev)) - base_mem)
 
     peak_unchunked = _measure(False)
     peak_chunked = _measure(True)

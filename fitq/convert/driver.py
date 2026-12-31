@@ -1817,6 +1817,9 @@ def _main(argv=None):
                 stream_rec = cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(
                     ai + 1, 1 - par, serial_receipts, streams, trimmed_names=serial_trimmed)
                 record_committed_stream_state(state, stream_rec)
+                for _sn in (set((stream_rec or {}).get("streams") or ()) | ({"comp"} if up_on else set())):
+                    if _sn in streams and isinstance(getattr(streams[_sn], "created", None), dict):
+                        streams[_sn].created[1 - par] = False
                 if sidecar_store is not None:
                     sidecar_store.record_committed_sidecars(
                         state, cap_coord.last_sidecar_receipts if shards else serial_sidecar_receipts)

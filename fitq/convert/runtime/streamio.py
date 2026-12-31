@@ -732,8 +732,9 @@ class RowWriter:
     rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
     rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None, force_drop: bool = False):
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None, force_drop: bool = False, on_commit=None):
         self.carry = carry
+        self._on_commit = on_commit
         self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
         r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
@@ -983,6 +984,8 @@ class RowWriter:
             release_pinned_cache()
         if self.err is not None:
             raise RuntimeError("RowWriter: the writer thread failed") from self.err
+        if self._on_commit is not None:
+            self._on_commit()
 
     def __enter__(self):
         return self
@@ -1019,10 +1022,12 @@ def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop
 def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None, force_drop: bool = False) -> RowWriter:
     """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
     t = st.h[par]
+    _cr = getattr(st, "created", None)
+    _mark_written = (lambda _m=_cr, _p=int(par): _m.__setitem__(_p, False)) if isinstance(_cr, dict) else None
     return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows,
                      carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io,
                      compute_digest=compute_digest, write_threads=write_threads, seq_lens=seq_lens,
-                     force_drop=force_drop)
+                     force_drop=force_drop, on_commit=_mark_written)
 
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):

@@ -29,7 +29,7 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
-from fitq.convert import driver, driver_workers, hout as fq_hout
+from fitq.convert import driver, driver_dense_shards, driver_workers, hout as fq_hout
 from fitq.convert.dense_row_shard import (
     ROW_SHARD_ALIGN,
     ROW_SHARD_MIN_ROWS,
@@ -742,7 +742,7 @@ def test_row_slice_crash_resume_and_planted_corrupt_missing_red(tmp_path: Path, 
     ctx1 = LayerCtx(choice=c4, rots=Rotations(0, dev, max_block_out=128), device=dev,
                     twosided=False, dense_twosided=False, fp32_scales=True, settings=st)
 
-    real_round_dense = driver_workers.round_dense
+    real_round_dense = driver_dense_shards.round_dense
     crash_fired = [False]
     recomputed_slices: list[tuple[str, tuple[int, int] | None]] = []
 
@@ -752,7 +752,7 @@ def test_row_slice_crash_resume_and_planted_corrupt_missing_red(tmp_path: Path, 
             raise RuntimeError("injected mid-layer row-slice crash")
         return real_round_dense(lyr, l_i, p_i, rk_i, hr, ho, c_i, lg, only=only, row_slices=row_slices)
 
-    monkeypatch.setattr(driver_workers, "round_dense", _crash_on_slice2)
+    monkeypatch.setattr(driver_dense_shards, "round_dense", _crash_on_slice2)
     with pytest.raises(RuntimeError, match="injected mid-layer row-slice crash"):
         driver_workers.dense_stage_sharded(
             layer, 0, pfx, hres, None, ctx1, store1, capd=capd, sig="sig_res",
@@ -770,7 +770,7 @@ def test_row_slice_crash_resume_and_planted_corrupt_missing_red(tmp_path: Path, 
                 recomputed_slices.append((k, rr))
         return real_round_dense(lyr, l_i, p_i, rk_i, hr, ho, c_i, lg, only=only, row_slices=row_slices)
 
-    monkeypatch.setattr(driver_workers, "round_dense", _spy_round_dense)
+    monkeypatch.setattr(driver_dense_shards, "round_dense", _spy_round_dense)
     store2 = driver_workers.SharedChunkStore("L000", lead=True, work=work)
     ctx2 = LayerCtx(choice=c4, rots=Rotations(0, dev, max_block_out=128), device=dev,
                     twosided=False, dense_twosided=False, fp32_scales=True, settings=st)

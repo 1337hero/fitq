@@ -347,10 +347,13 @@ def test_pipeline_wait_no_hol_blocking_and_spilled_verified_and_plain_row_separa
             assert torch.equal(r_grp[k].s, r_solo[k].s)
             assert torch.equal(r_grp[k].Q, r_solo[k].Q)
 
-    # 5. driver.py & driver_workers.py pass min_free_gib=16.0 to per-layer/per-task free_cuda_mem
+    # 5. driver.py & driver_workers.py (+ driver_dense_shards.py) pass min_free_gib=16.0 to per-layer/per-task free_cuda_mem
     root = Path(__file__).resolve().parents[1]
     drv_src = (root / "fitq" / "convert" / "driver.py").read_text(encoding="utf-8")
-    dw_src = (root / "fitq" / "convert" / "driver_workers.py").read_text(encoding="utf-8")
+    dw_src = (
+        (root / "fitq" / "convert" / "driver_workers.py").read_text(encoding="utf-8")
+        + (root / "fitq" / "convert" / "driver_dense_shards.py").read_text(encoding="utf-8")
+    )
     assert drv_src.count("min_free_gib=16.0") >= 1
     assert dw_src.count("min_free_gib=16.0") >= 5
     assert drv_src.count("min_free_gib=16.0") + dw_src.count("min_free_gib=16.0") >= 6

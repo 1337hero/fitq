@@ -582,7 +582,14 @@ class _TileTrellisQuantizer(Quantizer):
                     Q_out = torch.where(keep_rows[:, None], Q_out, Q_in32)
 
         if energy_preserve_srow_enabled():
-            blk_r = int(H_out.shape[1]) if (need_ho and H_out is not None and H_out.ndim == 3) else None
+            from fitq.convert.dense_row_shard import ROW_SHARD_ALIGN
+
+            if need_ho and H_out is not None and H_out.ndim == 3:
+                blk_r = int(H_out.shape[1])
+            elif not need_ho and int(W.shape[0]) % ROW_SHARD_ALIGN == 0:
+                blk_r = ROW_SHARD_ALIGN
+            else:
+                blk_r = None
             Q_out, s_new = apply_energy_preserving_srow(
                 W, Q_out, s_new, H=H32, h_is_sym=True, block_rows=blk_r, f32_min=float(f32_min),
             )

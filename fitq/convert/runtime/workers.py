@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch
 
-from fitq.convert.runtime.atomic import evict_page_cache, publish_new
+from fitq.convert.runtime import atomic as _atomic
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -426,7 +426,7 @@ def save_part(path: Path, obj) -> str:
     try:
         torch.save(obj, tmp)
         try:
-            publish_new(tmp, path)
+            _atomic.publish_new(tmp, path)
         except FileExistsError:
             tmp.unlink(missing_ok=True)
             if same_obj(obj, torch.load(path, map_location="cpu", weights_only=False)):
@@ -436,7 +436,7 @@ def save_part(path: Path, obj) -> str:
                                        {"host": platform.node(), "pid": os.getpid()}}))
             return "conflict"
         tmp.unlink(missing_ok=True)
-        evict_page_cache(path, sync=True)
+        _atomic.evict_page_cache(path, sync=True)
         return "saved"
     except BaseException:
         tmp.unlink(missing_ok=True)
