@@ -1246,6 +1246,7 @@ def generate(
     # (excludes CPU-only host tables, matching fitq.convert.protect.plan).
     protect_exact_tensors = 0
     protect_exact_bytes = 0.0
+    protect_exact_groups: dict[str, str] = {}
     protect_role_ckpt = info.get("protect_role_ckpt_bytes") or {}
     protect_members = info.get("protect_unit_members") or {}
     if protect_members and norm_uniform_bits is None:
@@ -1295,7 +1296,13 @@ def generate(
             fixed_text_non_head += promo_b
             fixed_text_bytes += promo_b
             if not keep_mems:
-                # Entire unit is promoted to exact BF16 by protect; remove its quantized budget from DP.
+                # Entire unit is promoted by protect; remove its quantized budget from DP and pin its
+                # exact/plain8 decision in width_map so convert agrees even near the tiny cutoff.
+                g_widths = {"8" if m.get("is_blockfp_16") else "exact" for m in tiny_mems}
+                uniform_w = next(iter(g_widths)) if len(g_widths) == 1 else "exact"
+                for k_m in u.keys:
+                    if k_m:
+                        protect_exact_groups[str(k_m)] = uniform_w
                 continue
             rem_numel = sum(int(m["numel"]) for m in keep_mems)
             rem_out_rows = sum(int(m["out_rows"]) for m in keep_mems)
@@ -1578,7 +1585,7 @@ def generate(
                                 if w_min in allowed[u.uid]:
                                     pos[u.uid] = allowed[u.uid].index(w_min)
 
-    groups: dict[str, str] = {}
+    groups: dict[str, str] = dict(protect_exact_groups)
     code_params: Counter[str] = Counter()
     role_widths: dict[str, Counter[str]] = {}
     mapped_payload = actual_solve_bytes = read_1u = read_8u = total_damage = 0.0

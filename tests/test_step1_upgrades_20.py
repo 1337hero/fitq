@@ -170,6 +170,98 @@ def test_automap_accounts_for_tiny_exact_promotions(tmp_path: Path):
     assert gen["summary"].get("protect_exact_tensors", 0) == 16
     assert gen["summary"].get("protect_exact_bytes", 0) == 16 * (16 * 512 * 2)
 
+    # Partial engine_group (q_proj kept + k_proj/v_proj tiny) stays uniform across all 3 keys in width_map["groups"]
+    groups = gen["width_map"]["groups"]
+    for l in range(8):
+        wq = groups.get(f"model.layers.{l}.self_attn.q_proj")
+        assert wq is not None and wq != "exact"
+        assert groups.get(f"model.layers.{l}.self_attn.k_proj") == wq
+        assert groups.get(f"model.layers.{l}.self_attn.v_proj") == wq
+
+
+def test_automap_pins_whole_unit_tiny_blockfp_to_plain8_and_non_blockfp_to_exact(tmp_path: Path, monkeypatch):
+    u_mixer = AllocUnit(
+        uid="L0.attn_hc.input_mix", layer=0, role="mixer",
+        keys=("model.layers.0.attn_hc.input_mix_down", "model.layers.0.attn_hc.input_mix_up"),
+        numel=2 * 256 * 128, out_rows=512, importance=1.0, in_dim=128,
+    )
+    u_mixer_bfp = AllocUnit(
+        uid="L0.mlp_hc.input_mix", layer=0, role="mixer",
+        keys=("model.layers.0.mlp_hc.input_mix",), numel=256 * 128, out_rows=256, importance=1.0, in_dim=128,
+    )
+    u_mixed_grp = AllocUnit(
+        uid="L0.ple_proj", layer=0, role="ple_proj",
+        keys=("model.layers.0.ple.key_proj", "model.layers.0.ple.value_proj"),
+        numel=2 * 256 * 128, out_rows=512, importance=1.0, in_dim=128,
+    )
+    u_exp = AllocUnit(
+        uid="L0.experts.down", layer=0, role="experts",
+        keys=("model.layers.0.mlp.experts.down",), numel=2_000_000_000, out_rows=16384, importance=1.0,
+        is_expert=True, in_dim=1024,
+    )
+    info = {
+        "units": [u_mixer, u_mixer_bfp, u_mixed_grp, u_exp],
+        "lm_head_unit": None,
+        "settings": None,
+        "is_moe": True,
+        "n_layers": 1,
+        "n_experts": 64,
+        "topk": 4,
+        "hidden_size": 1024,
+        "max_layer_params": 2_000_000_000,
+        "max_linear_dim": 16384,
+        "total_params": 2_000_163_840,
+        "mapped_params": 2_000_163_840,
+        "role_params": {"mixer": 98304, "ple_proj": 65536, "experts": 2_000_000_000},
+        "tied_embeddings": False,
+        "has_table": False,
+        "has_vision": False,
+        "has_mtp": False,
+        "fixed_text_non_head_bytes": 0.0,
+        "lm_head_bytes_plain8": 0.0,
+        "replicated_text_vram_bytes": 0.0,
+        "host_table_bytes": 0.0,
+        "vision_bytes_by_mode": {"omit": 0.0, "exact": 0.0, "fq6": 0.0},
+        "mtp_bytes_by_mode": {"omit": 0.0, "exact": 0.0, "fq6": 0.0},
+        "col_sharded_dims": [],
+        "protect_role_ckpt_bytes": {},
+        "protect_unit_members": {
+            u_mixer.uid: [
+                {
+                    "st_role": "mixer", "key": k, "numel": 256 * 128,
+                    "out_rows": 256, "in_dim": 128,
+                    "ckpt_bytes": float(256 * 128 * 2), "is_blockfp_16": False,
+                }
+                for k in u_mixer.keys
+            ],
+            u_mixer_bfp.uid: [{
+                "st_role": "mixer", "key": u_mixer_bfp.keys[0], "numel": u_mixer_bfp.numel,
+                "out_rows": u_mixer_bfp.out_rows, "in_dim": u_mixer_bfp.in_dim,
+                "ckpt_bytes": float(u_mixer_bfp.numel), "is_blockfp_16": True,
+            }],
+            u_mixed_grp.uid: [
+                {
+                    "st_role": "ple_proj", "key": u_mixed_grp.keys[0], "numel": 256 * 128,
+                    "out_rows": 256, "in_dim": 128,
+                    "ckpt_bytes": float(256 * 128), "is_blockfp_16": True,
+                },
+                {
+                    "st_role": "ple_proj", "key": u_mixed_grp.keys[1], "numel": 256 * 128,
+                    "out_rows": 256, "in_dim": 128,
+                    "ckpt_bytes": float(256 * 128 * 2), "is_blockfp_16": False,
+                },
+            ],
+        },
+    }
+    monkeypatch.setattr(automap, "inspect_model", lambda *_a, **_kw: info)
+    res = automap.generate(tmp_path, bpw=4.0, alloc="fast", vision="omit", mtp="omit")
+    groups = res["width_map"]["groups"]
+    assert res["summary"]["protect_exact_tensors"] == 5
+    # Whole-unit non-blockfp -> "exact"; whole-unit 16-aligned blockfp -> "8"; mixed engine group -> uniform "exact"
+    assert groups[u_mixer.keys[0]] == "exact" and groups[u_mixer.keys[1]] == "exact"
+    assert groups[u_mixer_bfp.keys[0]] == "8"
+    assert groups[u_mixed_grp.keys[0]] == "exact" and groups[u_mixed_grp.keys[1]] == "exact"
+
 
 def test_session_fisher_is_100pct_label_free_and_shard_exact(tmp_path: Path):
     rng = np.random.default_rng(42)
