@@ -20,11 +20,13 @@ Covers:
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1528,3 +1530,112 @@ def test_multi_output_expert_workers_lead_plus_worker_0bit_parity(tmp_path: Path
     verify_target(mg2, check_payloads=True)
     _assert_checkpoints_0bit_identical(ref4, mg4)
     _assert_checkpoints_0bit_identical(ref2, mg2)
+
+
+def test_shared_cholesky_cache_no_stale_id_reuse_after_delete() -> None:
+    """Deleting a cached Hessian tensor must never return its stale factor to a new tensor reusing id()."""
+    g = torch.Generator().manual_seed(123)
+    cache = mr.SharedCholeskyCache(0.01)
+
+    def _spd(n: int, scale: float) -> torch.Tensor:
+        A = torch.randn(n, n, generator=g, dtype=torch.float64)
+        return (A @ A.T) / float(n) + scale * torch.eye(n, dtype=torch.float64)
+
+    # Same-shape and mismatched-shape allocations after del Hop (matching round_dense_multi two-sided batch loop).
+    for idx, (n, scale) in enumerate([(32, 0.1), (32, 5.0), (64, 0.2), (32, 2.5), (48, 0.5), (64, 8.0)]):
+        Hop = _spd(n, scale)
+        got = cache.get_out_chol(Hop, f"hop_{idx}")
+        ref = fq_rounding.hinv_chol(Hop, f"ref_{idx}", out_dtype=torch.float32)
+        assert tuple(got.shape) == (n, n), f"stale shape mismatch at idx={idx}: {tuple(got.shape)} vs {(n, n)}"
+        assert torch.equal(got, ref), f"stale factor reused at idx={idx} (same-shape silent corruption)"
+        # Calling again while Hop is still alive hits cache.
+        assert cache.get_out_chol(Hop, f"hop_{idx}_hit") is got
+        del Hop
+        assert len(cache._out_chol) == 0 and len(cache._refs) == 0
+
+    # Same protection for input Hessian cache (_base / get_ldlq / get_twosided_in).
+    for idx, (n, scale) in enumerate([(32, 0.1), (32, 4.0), (64, 0.2), (32, 9.0)]):
+        H = _spd(n, scale).float()
+        dead_g, u_g, ub_g = cache.get_ldlq(H, 16, f"h_{idx}")
+        dead_r, u_r, ub_r = fq_rounding.precompute_ldlq(H, 0.01, d=16, what=f"href_{idx}")
+        assert tuple(u_g.shape) == (n, n)
+        assert torch.equal(dead_g, dead_r) and torch.equal(u_g, u_r) and torch.equal(ub_g, ub_r)
+        del H
+        assert len(cache._base) == 0 and len(cache._ubinv) == 0 and len(cache._refs) == 0
+
+    cache.clear()
+    assert not hasattr(cache, "_finalizers")
+    assert (
+        len(cache._refs) == 0
+        and len(cache._base) == 0
+        and len(cache._ubinv) == 0
+        and len(cache._two_in) == 0
+        and len(cache._out_chol) == 0
+    )
+
+
+def test_shared_cholesky_cache_gc_without_clear_while_hessians_alive() -> None:
+    """Dropping SharedCholeskyCache without clear() must release the cache and its cached tensors even while H lives."""
+    g = torch.Generator().manual_seed(456)
+
+    def _spd(n: int, scale: float) -> torch.Tensor:
+        A = torch.randn(n, n, generator=g, dtype=torch.float64)
+        return (A @ A.T) / float(n) + scale * torch.eye(n, dtype=torch.float64)
+
+    H = _spd(32, 0.25).float()
+    Hop = _spd(32, 0.5)
+    cache = mr.SharedCholeskyCache(0.01)
+
+    dead, U, ubinv = cache.get_ldlq(H, 16, "h_in")
+    two_in = cache.get_twosided_in(H, 16, "h_two")
+    Uo = cache.get_out_chol(Hop, "h_out")
+
+    cache_w = weakref.ref(cache)
+    u_w = weakref.ref(U)
+    ubinv_w = weakref.ref(ubinv)
+    two_w = weakref.ref(two_in[2])
+    uo_w = weakref.ref(Uo)
+    del dead, U, ubinv, two_in, Uo
+
+    assert cache_w() is cache
+    assert u_w() is not None and ubinv_w() is not None and two_w() is not None and uo_w() is not None
+
+    # Drop cache without calling clear() while tracked H and Hop are still alive.
+    del cache
+    assert cache_w() is None
+    gc.collect()
+    assert cache_w() is None
+    assert u_w() is None and ubinv_w() is None and two_w() is None and uo_w() is None
+    assert tuple(H.shape) == (32, 32) and tuple(Hop.shape) == (32, 32)
+
+    # Freeing H/Hop after the cache is already gone must be a no-op.
+    del H, Hop
+    gc.collect()
+
+    # While a cache stays alive, freeing one tracked Hessian evicts only its entries and releases its cached factors,
+    # and a stale weakref callback guard never evicts a live entry.
+    H_keep = _spd(32, 0.3).float()
+    H_drop = _spd(32, 0.7).float()
+    cache2 = mr.SharedCholeskyCache(0.01)
+    _, U_keep, _ = cache2.get_ldlq(H_keep, 16, "keep")
+    _, U_drop, ub_drop = cache2.get_ldlq(H_drop, 16, "drop")
+    two_drop = cache2.get_twosided_in(H_drop, 16, "drop_two")
+    u_drop_w = weakref.ref(U_drop)
+    ub_drop_w = weakref.ref(ub_drop)
+    two_drop_w = weakref.ref(two_drop[2])
+    del U_drop, ub_drop, two_drop
+
+    stale_ref = weakref.ref(H_drop)
+    cache2._evict_tid(id(H_keep), stale_ref)
+    assert id(H_keep) in cache2._base and id(H_keep) in cache2._refs
+
+    del H_drop, stale_ref
+    gc.collect()
+    assert u_drop_w() is None and ub_drop_w() is None and two_drop_w() is None
+    assert len(cache2._refs) == 1 and id(H_keep) in cache2._refs
+    assert cache2.get_ldlq(H_keep, 16, "keep_hit")[1] is U_keep
+
+    cache2.clear()
+    assert len(cache2._refs) == 0 and len(cache2._base) == 0
+    del U_keep, H_keep
+    gc.collect()
