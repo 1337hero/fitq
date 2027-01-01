@@ -347,10 +347,10 @@ def can_pingpong_onesided(B: int, m: int, n: int, dev: torch.device, *, in_pingp
     """
     if in_pingpong or dev.type != "cuda" or B < 16 or not _pingpong_enabled():
         return False
-    from fitq.convert.pipe_accel import multistream_pack_enabled
+    from fitq.convert.pipe_accel import in_multistream_worker, multistream_pack_enabled
     from fitq.convert.rounding import _cuda_avail_bytes
 
-    if not multistream_pack_enabled():
+    if in_multistream_worker() or not multistream_pack_enabled():
         return False
     n_sm = max(1, int(torch.cuda.get_device_properties(dev).multi_processor_count))
     half = B // 2
@@ -363,45 +363,11 @@ def can_pingpong_onesided(B: int, m: int, n: int, dev: torch.device, *, in_pingp
     return est_vram <= int(0.45 * avail_b)
 
 
-def _run_pingpong_halves(dev: torch.device, fn0, fn1, in_tensors0, in_tensors1):
+def _run_pingpong_halves(dev: torch.device, fn0, fn1, in_tensors0, in_tensors1, *, quantizers=()):
     """Execute two independent halves concurrently on 2 persistent side CUDA streams with strict stream fencing."""
-    from fitq.convert.pipe_accel import _ensure_cuda_linalg_initialized, get_by_code_streams
+    from fitq.convert.pipe_accel import run_pingpong_pair
 
-    _ensure_cuda_linalg_initialized(dev)
-    main = torch.cuda.current_stream(dev)
-    streams = get_by_code_streams(dev, 2)
-    for st in streams:
-        st.wait_stream(main)
-    for t in in_tensors0:
-        if isinstance(t, torch.Tensor) and t.is_cuda:
-            t.record_stream(streams[0])
-    for t in in_tensors1:
-        if isinstance(t, torch.Tensor) and t.is_cuda:
-            t.record_stream(streams[1])
-
-    out: list = [None, None]
-    errs: list[BaseException] = []
-    lock = threading.Lock()
-
-    def _run(slot: int, fn, st: torch.cuda.Stream) -> None:
-        try:
-            with torch.cuda.device(dev), torch.cuda.stream(st):
-                out[slot] = fn()
-        except BaseException as exc:
-            with lock:
-                errs.append(exc)
-
-    t0 = threading.Thread(target=_run, args=(0, fn0, streams[0]), name="fitq-pp1s-0")
-    t1 = threading.Thread(target=_run, args=(1, fn1, streams[1]), name="fitq-pp1s-1")
-    t0.start()
-    t1.start()
-    t0.join()
-    t1.join()
-    for st in streams:
-        main.wait_stream(st)
-    if errs:
-        raise errs[0]
-    return out[0], out[1]
+    return run_pingpong_pair(dev, fn0, fn1, in_tensors0, in_tensors1, quantizers=quantizers)
 
 
 def ldlq_multi_batched(
@@ -430,7 +396,7 @@ def ldlq_multi_batched(
     # Dual-stream ping-pong overlap (packing || rounding) on large same-code batches (0-bit exact).
     if can_pingpong_onesided(B, m, n, dev, in_pingpong=_in_pingpong):
         half = B // 2
-        if jobs[0][2] is not jobs[half][2]:
+        if len({id(j[2]) for j in jobs}) == B:
             jobs_0, jobs_1 = list(jobs[:half]), list(jobs[half:])
             inp_0, inp_1 = list(inplace_flags[:half]), list(inplace_flags[half:])
             pre_0 = {k: v for k, v in pre_by_key.items()}
@@ -446,14 +412,26 @@ def ldlq_multi_batched(
                 lambda: ldlq_multi_batched(jobs_1, quantize_many, pre_1, damp, lazy, inp_1, _in_pingpong=True),
                 ts0,
                 ts1,
+                quantizers=(q0,),
             )
-            pre_by_key.clear()
             if r0 is None or r1 is None:
                 return None
+            pre_by_key.clear()
             main = torch.cuda.current_stream(dev)
             for t in (*r0, *r1):
                 if isinstance(t, torch.Tensor) and t.is_cuda:
                     t.record_stream(main)
+            for _, _, q_j, _ in jobs:
+                cap_j = cap_of.get(id(q_j)) if isinstance(cap_of, dict) else None
+                for t in (
+                    getattr(cap_j, "states", None) if cap_j is not None else None,
+                    getattr(cap_j, "u8", None) if cap_j is not None else None,
+                    getattr(q_j, "s", None),
+                    getattr(q_j, "_floored_nz", None),
+                    getattr(q_j, "last_states", None),
+                ):
+                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                        t.record_stream(main)
             return list(r0) + list(r1)
 
     # Fit quantizers and verify fused encoder eligibility before allocating batched state

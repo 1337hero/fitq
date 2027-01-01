@@ -3626,6 +3626,12 @@ void clear_workspace() {
     g_v8_ws.clear();
 }
 
+void init_device(int dev) {
+    TORCH_CHECK(dev >= 0 && dev < c10::cuda::device_count(), "fitq2_v8_fused.init_device: invalid device ", dev);
+    c10::cuda::CUDAGuard device_guard(dev);
+    (void)ensure_dev_info(dev);
+}
+
 // ============================================================================
 // Fused LDLQ 16x16 Decode / Diff Kernel (V=8, nsteps=32)
 // ============================================================================
@@ -4056,4 +4062,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("status_acc") = c10::nullopt);
     m.def("decode", &decode, "FITQ 2.0-dev u8 decoder");
     m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
+    m.def("init_device", &init_device, "Pre-initialize CUDA kernel attributes and occupancy cache on device");
 }

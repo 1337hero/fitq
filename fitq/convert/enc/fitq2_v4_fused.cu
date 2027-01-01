@@ -3991,6 +3991,7 @@ std::mutex g_v4_mu;
 std::map<std::pair<int, uintptr_t>, V4Workspace> g_v4_ws;
 std::map<int, int> g_v4_sm_count;
 std::map<int, bool> g_v4_ex_smem_set;
+std::map<int, bool> g_v4_dev_inited;
 std::map<std::pair<int, const void*>, int> g_v4_kern_blks_per_sm;
 
 int get_sm_count(int dev) {
@@ -4040,6 +4041,88 @@ void clear_workspace() {
 }
 
 template <int QMODE, int KS_C, int SCREEN, int KM_V, int NSP, int NT, int MIN_BLKS>
+int register_v4_impl_locked(int dev, bool strict_hip_smem) {
+  constexpr int HT_N = 1024;
+  constexpr int BUF_UNIQ = 4480;
+  using L = LayV4<QMODE, KS_C, KM_V, HT_N, BUF_UNIQ, NT>;
+
+  auto kern = fitq2_v4_fast_kern<QMODE, KS_C, SCREEN, KM_V, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
+  const void* kptr = reinterpret_cast<const void*>(kern);
+  auto it_b = g_v4_kern_blks_per_sm.find({dev, kptr});
+  if (it_b != g_v4_kern_blks_per_sm.end()) {
+    return it_b->second;
+  }
+  int bpsm = 0;
+#ifdef __HIP_PLATFORM_AMD__
+  int max_smem = 0;
+  TORCH_CHECK(hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
+  if (max_smem < L::total) {
+    if (strict_hip_smem) {
+      TORCH_CHECK(false,
+                  "fitq2_v4_fused: fast kernel dynamic shared memory (", L::total,
+                  " B) exceeds ROCm device ", dev, " LDS limit (", max_smem, " B)");
+    }
+    return 0;
+  }
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != hipSuccess || bpsm < 1) {
+    bpsm = MIN_BLKS;
+  }
+#else
+  (void)strict_hip_smem;
+  cudaDeviceProp prop{};
+  C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+  const int need_smem_sm = MIN_BLKS * L::total;
+  int carveout = cudaSharedmemCarveoutMaxShared;
+  if (prop.sharedMemPerMultiprocessor > 114688) {
+    // On 164 KiB+ SMs (e.g. sm_80), request only the SMEM carveout needed for MIN_BLKS so L1 gets 92-128 KiB!
+    if (need_smem_sm <= 65536) carveout = 35;
+    else if (need_smem_sm <= 102400) carveout = 60;
+    else if (need_smem_sm <= 135168) carveout = 80;
+  }
+  C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
+  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != cudaSuccess || bpsm < 1) {
+    bpsm = MIN_BLKS;
+  }
+#endif
+  g_v4_kern_blks_per_sm[{dev, kptr}] = bpsm;
+  return bpsm;
+}
+
+template <int QMODE, int KS_C, int SCREEN, int KM_V, int NSP>
+void register_v4_spec_locked(int dev) {
+  constexpr int NSP_512 = (NSP > 0) ? 16 : 0;
+  (void)register_v4_impl_locked<QMODE, KS_C, SCREEN, KM_V, NSP_512, 512, 2>(dev, /*strict_hip_smem=*/false);
+  (void)register_v4_impl_locked<QMODE, KS_C, SCREEN, KM_V, NSP, 256, 4>(dev, /*strict_hip_smem=*/false);
+}
+
+void init_device(int dev) {
+  TORCH_CHECK(dev >= 0 && dev < c10::cuda::device_count(), "fitq2_v4_fused.init_device: invalid device ", dev);
+  c10::cuda::CUDAGuard device_guard(dev);
+  (void)get_sm_count(dev);
+  ensure_exact_smem(dev);
+  std::lock_guard<std::mutex> lk(g_v4_mu);
+  if (g_v4_dev_inited[dev]) return;
+  register_v4_spec_locked<1, 7, SCR_UNI, 2048, 0>(dev);
+  register_v4_spec_locked<1, 6, SCR_MOD4, 512, 0>(dev);
+  register_v4_spec_locked<1, 6, SCR_MOD4, 1024, 0>(dev);
+  register_v4_spec_locked<1, 8, SCR_BIMOD, 512, 8>(dev);
+  register_v4_spec_locked<1, 8, SCR_BIMOD, 1024, 8>(dev);
+  register_v4_spec_locked<2, 6, SCR_INTV, 512, 0>(dev);
+  register_v4_spec_locked<2, 6, SCR_INTV, 1024, 0>(dev);
+  register_v4_spec_locked<2, 8, SCR_UNI, 512, 8>(dev);
+  register_v4_spec_locked<2, 8, SCR_UNI, 1024, 8>(dev);
+  register_v4_spec_locked<2, 8, SCR_INTV, 512, 8>(dev);
+  register_v4_spec_locked<2, 8, SCR_INTV, 1024, 8>(dev);
+  register_v4_spec_locked<2, 10, SCR_UNI, 512, 8>(dev);
+  register_v4_spec_locked<2, 10, SCR_UNI, 1024, 8>(dev);
+  register_v4_spec_locked<2, 10, SCR_MOD4, 512, 8>(dev);
+  register_v4_spec_locked<2, 10, SCR_MOD4, 1024, 8>(dev);
+  register_v4_spec_locked<3, 8, SCR_INTV, 512, 8>(dev);
+  register_v4_spec_locked<3, 8, SCR_INTV, 1024, 8>(dev);
+  g_v4_dev_inited[dev] = true;
+}
+
+template <int QMODE, int KS_C, int SCREEN, int KM_V, int NSP, int NT, int MIN_BLKS>
 void launch_v4_impl(
     const V4Args& args, V4IO& io, int dev, cudaStream_t stream, int n_sm,
     int64_t min_pool_words, V4Workspace& ws, const torch::TensorOptions& opts_i32) {
@@ -4048,39 +4131,7 @@ void launch_v4_impl(
   using L = LayV4<QMODE, KS_C, KM_V, HT_N, BUF_UNIQ, NT>;
 
   auto kern = fitq2_v4_fast_kern<QMODE, KS_C, SCREEN, KM_V, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
-  const void* kptr = reinterpret_cast<const void*>(kern);
-  int bpsm = 0;
-  auto it_b = g_v4_kern_blks_per_sm.find({dev, kptr});
-  if (it_b != g_v4_kern_blks_per_sm.end()) {
-    bpsm = it_b->second;
-  } else {
-#ifdef __HIP_PLATFORM_AMD__
-    int max_smem = 0;
-    TORCH_CHECK(hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
-    TORCH_CHECK(max_smem >= L::total,
-                "fitq2_v4_fused: fast kernel dynamic shared memory (", L::total,
-                " B) exceeds ROCm device ", dev, " LDS limit (", max_smem, " B)");
-    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != hipSuccess || bpsm < 1) {
-      bpsm = MIN_BLKS;
-    }
-#else
-    cudaDeviceProp prop{};
-    C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
-    const int need_smem_sm = MIN_BLKS * L::total;
-    int carveout = cudaSharedmemCarveoutMaxShared;
-    if (prop.sharedMemPerMultiprocessor > 114688) {
-      // On 164 KiB+ SMs (e.g. sm_80), request only the SMEM carveout needed for MIN_BLKS so L1 gets 92-128 KiB!
-      if (need_smem_sm <= 65536) carveout = 35;
-      else if (need_smem_sm <= 102400) carveout = 60;
-      else if (need_smem_sm <= 135168) carveout = 80;
-    }
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != cudaSuccess || bpsm < 1) {
-      bpsm = MIN_BLKS;
-    }
-#endif
-    g_v4_kern_blks_per_sm[{dev, kptr}] = bpsm;
-  }
+  const int bpsm = register_v4_impl_locked<QMODE, KS_C, SCREEN, KM_V, NSP, NT, MIN_BLKS>(dev, /*strict_hip_smem=*/true);
 
   const int max_grid = n_sm * bpsm;
   const int grid = (io.n_items < max_grid) ? io.n_items : max_grid;
@@ -4492,4 +4543,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
         py::arg("status_acc") = c10::nullopt);
   m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
+  m.def("init_device", &init_device, "Pre-initialize CUDA kernel attributes and occupancy cache on device");
 }

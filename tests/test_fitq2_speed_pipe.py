@@ -477,6 +477,9 @@ def test_moe_dshards_and_window3_end_to_end_zero_bit_parity(tmp_path: Path):
 # 6. Multi-stream concurrent by_code packing: wave planner VRAM guards + CUDA 0-bit parity
 # ----------------------------------------------------------------------------------------------------
 def test_plan_multistream_waves_saturation_and_vram_guards():
+    from types import SimpleNamespace
+    from fitq.convert.pipe_accel import estimate_one_batch_metrics, estimate_two_part_metrics
+
     # Under-saturated by_code groups pack into a concurrent wave when VRAM permits
     tasks_under = [
         {"kind": "two", "idx": 0, "peak_tiles": 64, "est_vram": 512 << 20},
@@ -490,13 +493,207 @@ def test_plan_multistream_waves_saturation_and_vram_guards():
     waves_tight = plan_multistream_waves(tasks_under, max_grid=196, avail_vram_bytes=3 << 30)
     assert all(len(w) == 1 for w in waves_tight)
 
-    # Mixed two (down_proj) + one (gate_up) overlap into a single concurrent wave
-    tasks_mixed = [
+    # Mixed two (down_proj) + under-saturated one (gate_up) overlap into a single concurrent wave
+    tasks_mixed_under = [
+        {"kind": "two", "idx": 0, "peak_tiles": 512, "est_vram": 2 << 30},
+        {"kind": "one", "idx": 0, "peak_tiles": 256, "est_vram": 1 << 30},
+    ]
+    waves_mix = plan_multistream_waves(tasks_mixed_under, max_grid=196, avail_vram_bytes=40 << 30)
+    assert len(waves_mix) == 1 and len(waves_mix[0]) == 2
+
+    # Already-saturated one-sided task (peak_tiles >= 2 * max_grid, e.g. --starts 4) MUST run standalone
+    tasks_mixed_sat = [
         {"kind": "two", "idx": 0, "peak_tiles": 512, "est_vram": 2 << 30},
         {"kind": "one", "idx": 0, "peak_tiles": 1024, "est_vram": 1 << 30},
     ]
-    waves_mix = plan_multistream_waves(tasks_mixed, max_grid=196, avail_vram_bytes=40 << 30)
-    assert len(waves_mix) == 1 and len(waves_mix[0]) == 2
+    waves_sat = plan_multistream_waves(tasks_mixed_sat, max_grid=196, avail_vram_bytes=40 << 30)
+    assert [len(w) for w in waves_sat] == [1, 1]
+
+    # Near-saturation tasks stop packing once combined tiles cross sat_thresh (avoiding 4-stream oversubscription)
+    tasks_near_sat = [
+        {"kind": "one", "idx": i, "peak_tiles": 300, "est_vram": 512 << 20} for i in range(4)
+    ]
+    waves_near = plan_multistream_waves(tasks_near_sat, max_grid=196, avail_vram_bytes=40 << 30)
+    assert [len(w) for w in waves_near] == [2, 2]
+
+    # Tile estimators MUST multiply by effective starts even on UNFIITED CodeChoice quantizers (q.code is None, q._pm set)
+    w_one = torch.empty((384, 1024), dtype=torch.float32)
+    h_one = torch.empty((1024, 1024), dtype=torch.float32)
+    q_s1 = CodeChoice("fq2", "1x", snapshot="2.0-dev", starts=1).quantizer("q_s1", fp32_scales=True)
+    q_s4 = CodeChoice("fq2", "1x", snapshot="2.0-dev", starts=4).quantizer("q_s4", fp32_scales=True)
+    assert q_s4.code is None and q_s4._pm.starts == 4
+    batch_s1 = [[SimpleNamespace(W=w_one, H=h_one, q=q_s1)] for _ in range(25)]
+    batch_s4 = [[SimpleNamespace(W=w_one, H=h_one, q=q_s4)] for _ in range(25)]
+    t1, _ = estimate_one_batch_metrics(batch_s1)
+    t4, _ = estimate_one_batch_metrics(batch_s4)
+    assert t1 == 600 and t4 == 2400
+
+    part_s1 = [SimpleNamespace(W=w_one, H=h_one, Hop=None, q=q_s1)]
+    part_s4 = [SimpleNamespace(W=w_one, H=h_one, Hop=None, q=q_s4)]
+    p1, _ = estimate_two_part_metrics(part_s1)
+    p4, _ = estimate_two_part_metrics(part_s4)
+    assert p1 == 24 and p4 == 96
+
+
+def test_multistream_guards_no_nested_pingpong_deferred_clock_and_persistent_pool(monkeypatch):
+    import threading
+    from fitq.convert import pipe_accel as pa
+    from fitq.convert import rounding as fq_rounding
+    from fitq.convert import rounding_fast as rf
+    from fitq.convert import twosided_batched as tb
+    from fitq.convert.runtime import clock as fq_clock
+
+    # 1. ldlq_multi forwards _in_multistream into ldlq_multi_batched(_in_pingpong=...)
+    seen_in_pp: list[bool] = []
+    w = torch.zeros((16, 16))
+    h = torch.eye(16)
+    dummy_job = [(w, h, object(), "j0")]
+    with monkeypatch.context() as mp:
+        mp.setattr(rf, "can_batch_onesided_jobs", lambda *_a, **_kw: True)
+
+        def _fake_batched(jobs, _qm, _pre, _damp, _lazy, _inp, *, _in_pingpong=False):
+            seen_in_pp.append(bool(_in_pingpong))
+            return [j[0] for j in jobs]
+
+        mp.setattr(rf, "ldlq_multi_batched", _fake_batched)
+        fq_rounding.ldlq_multi(dummy_job, lambda *a: [], precomputed_by_id={(id(h), 1): (h, h, None)}, _in_multistream=False)
+        fq_rounding.ldlq_multi(dummy_job, lambda *a: [], precomputed_by_id={(id(h), 1): (h, h, None)}, _in_multistream=True)
+    assert seen_in_pp == [False, True]
+
+    # 2. Thread-local in_multistream_worker() blocks both 1-sided and 2-sided nested ping-pong
+    dev = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: type("P", (), {"multi_processor_count": 108})())
+    monkeypatch.setattr(fq_rounding, "_cuda_avail_bytes", lambda _d: 55 * (1 << 30))
+    assert rf.can_pingpong_onesided(16, 1024, 2048, dev) is True
+    assert tb._can_pingpong_twosided(16, 128, 64, 2048, 1024, dev, in_pipelined=False) is True
+    pa._MS_TLS.active = True
+    try:
+        assert rf.can_pingpong_onesided(16, 1024, 2048, dev) is False
+        assert tb._can_pingpong_twosided(16, 128, 64, 2048, 1024, dev, in_pipelined=False) is False
+    finally:
+        pa._MS_TLS.active = False
+
+    # 3. defer_packing_flush suppresses worker auto-flush; flush_packing_if_full resolves on main thread
+    class _FakeEvt:
+        def __init__(self, enable_timing=True):
+            self.synced = False
+
+        def record(self):
+            pass
+
+        def synchronize(self):
+            self.synced = True
+
+        def elapsed_time(self, _other):
+            return 1.0
+
+    flushes: list[int] = []
+    orig_ps = fq_clock.packing_seconds
+    monkeypatch.setattr(fq_clock, "_PENDING_FLUSH_THRESHOLD", 2)
+    monkeypatch.setattr(fq_clock, "_PENDING", [])
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvt)
+    monkeypatch.setattr(fq_clock, "packing_seconds", lambda: (flushes.append(len(fq_clock._PENDING)), orig_ps())[1])
+
+    with fq_clock.defer_packing_flush():
+        for _ in range(3):
+            with fq_clock.packing_timer(dev):
+                pass
+    assert flushes == [], f"worker auto-flushed while deferred: {flushes}"
+    assert len(fq_clock._PENDING) == 3
+    assert fq_clock.flush_packing_if_full() is True
+    assert flushes == [3] and len(fq_clock._PENDING) == 0
+
+    # 4. _ensure_quantizer_kernels_initialized handles unfitted CodeChoice quantizers + tuple-keyed build._LOADED
+    from fitq.convert.enc import pmvit
+    from fitq.convert.runtime import build as _build
+
+    class _NoopCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    init_calls: list[tuple[str, int]] = []
+    loaded_calls: list[str] = []
+
+    class _FakeExt:
+        def __init__(self, name: str):
+            self._name = name
+
+        def init_device(self, d: int):
+            init_calls.append((self._name, d))
+
+    monkeypatch.setattr(pa, "_CUDA_KERNEL_INIT", set())
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: _NoopCtx())
+    monkeypatch.setattr(_build, "_LOADED", {("fitq2_v4_fused", (8, 0)): _FakeExt("fitq2_v4_fused")})
+    monkeypatch.setattr(pmvit, "load", lambda name: (loaded_calls.append(name), _FakeExt(name))[1])
+
+    q_v4_unfit = CodeChoice("fq2", "1x", snapshot="2.0-dev", starts=4).quantizer("u_v4", fp32_scales=True)
+    q_v8_unfit = CodeChoice("fq1p25", "1x", snapshot="2.0-dev", starts=4).quantizer("u_v8", fp32_scales=True)
+    assert q_v4_unfit.code is None and q_v8_unfit.code is None
+    pa._ensure_quantizer_kernels_initialized(dev, [q_v4_unfit, q_v8_unfit])
+    pa._ensure_quantizer_kernels_initialized(dev, [q_v4_unfit, q_v8_unfit])  # second call must be a cached no-op
+    assert init_calls == [("fitq2_v4_fused", 0), ("fitq2_v8_fused", 0)]
+    assert loaded_calls == ["fitq2_v8_fused"]  # v4 was already in _LOADED under tuple key
+
+    # 5. Persistent worker pool reuses the same threads across waves and propagates exceptions
+    class _FakeStream:
+        def wait_stream(self, _other):
+            pass
+
+    monkeypatch.setattr(pa, "_ensure_cuda_linalg_initialized", lambda _d: True)
+    monkeypatch.setattr(pa, "_ensure_quantizer_kernels_initialized", lambda _d, _q: None)
+    monkeypatch.setattr(pa, "get_by_code_streams", lambda _d, n: [_FakeStream() for _ in range(n)])
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: _FakeStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: _NoopCtx())
+
+    tids_seen: set[int] = set()
+    wave2 = [{"id": "a"}, {"id": "b"}]
+    pool_before = pa._get_worker_pool(0, pingpong=False)
+    for _ in range(6):
+        out = pa.run_multistream_wave(
+            wave2,
+            dev,
+            lambda t: (tids_seen.add(threading.get_ident()), {t["id"]: pa.in_multistream_worker()})[1],
+            lambda _t: [],
+            lambda _r: [],
+        )
+        assert out == {"a": True, "b": True}
+    assert pa._get_worker_pool(0, pingpong=False) is pool_before
+    assert 1 <= len(tids_seen) <= pa.MAX_MULTISTREAM_GROUPS  # 12 task submissions reused persistent pool threads
+
+    with pytest.raises(RuntimeError, match="planted worker fault"):
+        pa.run_multistream_wave(
+            wave2,
+            dev,
+            lambda t: (_ for _ in ()).throw(RuntimeError("planted worker fault")) if t["id"] == "b" else {"a": 1},
+            lambda _t: [],
+            lambda _r: [],
+        )
+
+    # 6. run_pingpong_pair concurrent + sequential fallback when linalg init fails
+    r_conc = pa.run_pingpong_pair(dev, lambda: pa.in_multistream_worker(), lambda: pa.in_multistream_worker(), [], [])
+    assert r_conc == (True, True)
+    monkeypatch.setattr(pa, "_ensure_cuda_linalg_initialized", lambda _d: False)
+    r_seq = pa.run_pingpong_pair(dev, lambda: ("seq0", pa.in_multistream_worker()), lambda: ("seq1", pa.in_multistream_worker()), [], [])
+    assert r_seq == (("seq0", False), ("seq1", False))
+
+    # 7. ldlq_multi_batched ping-pong preserves pre_by_key when halves fall back with None
+    pre_keep = {(id(h), 1): (h, h, None)}
+    monkeypatch.setattr(rf, "can_pingpong_onesided", lambda *_a, **_kw: True)
+    monkeypatch.setattr(rf, "_run_pingpong_halves", lambda *_a, **_kw: (None, None))
+    fake_qm = lambda *a: []
+    fake_qm._fitq_default_capture = {}
+    res_none = rf.ldlq_multi_batched(
+        [(w, h, object(), f"j{i}") for i in range(4)],
+        fake_qm,
+        pre_keep,
+        0.01,
+        128,
+        [False] * 4,
+    )
+    assert res_none is None and (id(h), 1) in pre_keep
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for multi-stream by_code parity")
@@ -535,6 +732,31 @@ def test_multistream_by_code_round_items_and_shared_down_0bit_parity(monkeypatch
         assert torch.equal(got[k].states, ref[k].states), f"{k}: states differed under multi-stream!"
         assert torch.equal(got[k].s, ref[k].s), f"{k}: row scales differed under multi-stream!"
         assert torch.equal(got[k].Q, ref[k].Q), f"{k}: decoded Q differed under multi-stream!"
+
+    # Also verify mixed v16/v8/v4 --starts 4 with precomputed_ldlq + kernel pre-init is 0-bit identical
+    from fitq.convert.rounding import precompute_ldlq
+
+    c_v16 = CodeChoice("fq0p5", "1x", snapshot="2.0-dev", starts=4)
+    c_v8 = CodeChoice("fq1p25", "1x", snapshot="2.0-dev", starts=4)
+    c_v4 = CodeChoice("fq2", "1x", snapshot="2.0-dev", starts=4)
+    pre_h = precompute_ldlq(h_shared, 0.01, 16, "pre_h")
+
+    def _build_s4_items():
+        return [
+            Item(name="s4_v16", W=ws[0].clone(), H=h_shared, Hop=None, precomputed_ldlq=pre_h, q=c_v16.quantizer("s4_v16", fp32_scales=True, srow_refit=True)),
+            Item(name="s4_v8", W=ws[1].clone(), H=h_shared, Hop=None, precomputed_ldlq=pre_h, q=c_v8.quantizer("s4_v8", fp32_scales=True, srow_refit=True)),
+            Item(name="s4_v4", W=ws[2].clone(), H=h_shared, Hop=None, precomputed_ldlq=pre_h, q=c_v4.quantizer("s4_v4", fp32_scales=True, srow_refit=True)),
+        ]
+
+    monkeypatch.setenv("FITQ_MULTISTREAM_PACK", "0")
+    ref_s4 = round_items(_build_s4_items(), damp=0.01)
+    monkeypatch.setenv("FITQ_MULTISTREAM_PACK", "1")
+    got_s4 = round_items(_build_s4_items(), damp=0.01)
+    assert len(got_s4) == 3
+    for k in ref_s4:
+        assert torch.equal(got_s4[k].states, ref_s4[k].states), f"{k}: starts=4 states differed!"
+        assert torch.equal(got_s4[k].s, ref_s4[k].s), f"{k}: starts=4 row scales differed!"
+        assert torch.equal(got_s4[k].Q, ref_s4[k].Q), f"{k}: starts=4 decoded Q differed!"
 
     # Also prove round_experts with use_shared_down=True overlap is 0-bit identical
     E, I, D = 8, 64, 128

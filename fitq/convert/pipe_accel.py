@@ -17,6 +17,7 @@ Provides:
 """
 from __future__ import annotations
 
+import atexit
 from concurrent.futures import Future, ThreadPoolExecutor
 import dataclasses
 import json
@@ -44,6 +45,7 @@ from fitq.convert.moe_pipe import (
     resolve_moe_pipeline_plan,
 )
 from fitq.convert.runner import available_host_ram_bytes, count_reclaimable_cache_env
+from fitq.convert.runtime.clock import defer_packing_flush, flush_packing_if_full
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 from fitq.format.records import SignVector
 
@@ -60,6 +62,100 @@ MULTISTREAM_PER_STREAM_OVERHEAD_BYTES = 192 << 20  # workspace + cuBLAS scratch 
 _BY_CODE_STREAMS: dict[tuple[int, int], torch.cuda.Stream] = {}
 _BY_CODE_STREAMS_LOCK = threading.Lock()
 _CUDA_LINALG_INIT: set[int] = set()
+_CUDA_KERNEL_INIT: set[tuple[int, str]] = set()
+_MS_WORKER_POOLS: dict[tuple[int, int], ThreadPoolExecutor] = {}
+_PP_WORKER_POOLS: dict[tuple[int, int], ThreadPoolExecutor] = {}
+_MS_TLS = threading.local()
+
+
+def _shutdown_worker_pools() -> None:
+    with _BY_CODE_STREAMS_LOCK:
+        pools = list(_MS_WORKER_POOLS.values()) + list(_PP_WORKER_POOLS.values())
+        _MS_WORKER_POOLS.clear()
+        _PP_WORKER_POOLS.clear()
+    for pool in pools:
+        try:
+            pool.shutdown(wait=False)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_worker_pools)
+
+
+def in_multistream_worker() -> bool:
+    """True when executing inside a multi-stream packing or ping-pong worker thread."""
+    return bool(getattr(_MS_TLS, "active", False))
+
+
+def _get_worker_pool(dev_idx: int, *, pingpong: bool = False) -> ThreadPoolExecutor:
+    table = _PP_WORKER_POOLS if pingpong else _MS_WORKER_POOLS
+    max_workers = 2 if pingpong else MAX_MULTISTREAM_GROUPS
+    prefix = f"fitq-pp-d{dev_idx}" if pingpong else f"fitq-ms-d{dev_idx}"
+    key = (os.getpid(), int(dev_idx))
+    with _BY_CODE_STREAMS_LOCK:
+        pool = table.get(key)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=prefix)
+            table[key] = pool
+        return pool
+
+
+def _quantizer_code(q: Any) -> Any:
+    """Return the underlying ``PMCode`` for a fitted (``q.code``) or unfitted (``q._pm``) quantizer."""
+    if q is None:
+        return None
+    code = getattr(q, "code", None)
+    if code is not None:
+        return code
+    return getattr(q, "_pm", None)
+
+
+def _ensure_quantizer_kernels_initialized(dev: torch.device, quantizers) -> None:
+    """Pre-initialize fused encoder CUDA attributes on the main thread before concurrent worker dispatch."""
+    if dev.type != "cuda":
+        return
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    needed: set[str] = set()
+    for q in quantizers:
+        code = _quantizer_code(q)
+        if code is not None and hasattr(code, "_fitq2_fused_ext"):
+            try:
+                v = max(1, int(getattr(code, "V", 4)))
+                keep = int(getattr(code, "keep", 0))
+                ext_name = code._fitq2_fused_ext(keep, 256 // v)
+            except Exception:
+                ext_name = None
+            if ext_name:
+                needed.add(str(ext_name))
+    from fitq.convert.runtime import build as _build
+
+    with _build._LOAD_LOCK:
+        loaded_items = list(_build._LOADED.items())
+    for raw_key, ext in loaded_items:
+        ext_name = str(raw_key[0]) if isinstance(raw_key, tuple) and raw_key else str(raw_key)
+        init_key = (dev_idx, ext_name)
+        with _BY_CODE_STREAMS_LOCK:
+            already = init_key in _CUDA_KERNEL_INIT
+        if not already and hasattr(ext, "init_device") and callable(ext.init_device):
+            with torch.cuda.device(dev):
+                ext.init_device(dev_idx)
+            with _BY_CODE_STREAMS_LOCK:
+                _CUDA_KERNEL_INIT.add(init_key)
+
+    with _BY_CODE_STREAMS_LOCK:
+        to_load = [name for name in sorted(needed) if (dev_idx, name) not in _CUDA_KERNEL_INIT]
+    if not to_load:
+        return
+    from fitq.convert.enc import pmvit
+
+    with torch.cuda.device(dev):
+        for name in to_load:
+            ext = pmvit.load(name)
+            if hasattr(ext, "init_device") and callable(ext.init_device):
+                ext.init_device(dev_idx)
+            with _BY_CODE_STREAMS_LOCK:
+                _CUDA_KERNEL_INIT.add((dev_idx, name))
 
 
 _CUDA_HANDLE_ERR_TOKENS = (
@@ -1016,13 +1112,26 @@ def get_by_code_streams(dev: torch.device, n: int) -> list[torch.cuda.Stream]:
         return out
 
 
+def _quantizer_starts(q: Any) -> int:
+    """Effective cyclic multi-start count for fitted or unfitted ``q`` (``>= 1``)."""
+    code = _quantizer_code(q)
+    val = getattr(code, "starts", None) if code is not None else None
+    if val is None:
+        val = getattr(q, "starts", 1)
+    try:
+        return max(1, int(val))
+    except (TypeError, ValueError):
+        return 1
+
+
 def estimate_two_part_metrics(part: list) -> tuple[int, int]:
     """Return ``(peak_tiles, est_working_vram_bytes)`` for one two-sided ``by_code`` group."""
     peak_tiles = 0
     vram_b = MULTISTREAM_PER_STREAM_OVERHEAD_BYTES
     for it in part:
         m, n = int(it.W.shape[0]), int(it.W.shape[1])
-        peak_tiles += min(m // 16, n // 16)
+        starts = _quantizer_starts(getattr(it, "q", None))
+        peak_tiles += min(m // 16, n // 16) * starts
         hop_b = int(it.Hop.numel()) * 4 if it.Hop is not None else 0
         vram_b += m * n * 12 + hop_b + n * n * 8
     return peak_tiles, vram_b
@@ -1036,7 +1145,8 @@ def estimate_one_batch_metrics(batch: list[list]) -> tuple[int, int]:
     for u in batch:
         u_rows = sum(int(it.W.shape[0]) for it in u)
         u_cols = int(u[0].W.shape[1])
-        tiles += max(1, u_rows // 16)
+        starts = _quantizer_starts(getattr(u[0], "q", None))
+        tiles += max(1, u_rows // 16) * starts
         vram_b += u_rows * u_cols * 8
         hid = id(u[0].H)
         if hid not in seen_h:
@@ -1057,9 +1167,11 @@ def plan_multistream_waves(
     Each task dict contains ``{"kind": "two"|"one", "peak_tiles": int, "est_vram": int, ...}``.
     Packs ``2..max_streams`` tasks into a concurrent wave when:
       1. Multiple tasks are under-saturated (``peak_tiles < 2 * max_grid``), OR
-      2. A two-sided task (whose ramp wavefronts under-saturate the GPU) pairs with one-sided
-         task(s) (e.g. ``down_proj`` overlapped concurrently with ``gate_up``).
-    Strictly bounded by live free VRAM so 24 GB GPUs fall back cleanly to 1-stream waves.
+      2. A two-sided task (whose ramp wavefronts under-saturate the GPU) pairs with under-saturated
+         one-sided task(s) (e.g. ``down_proj`` overlapped concurrently with ``gate_up``).
+    Already-saturated one-sided tasks (``peak_tiles >= 2 * max_grid``, accounting for ``--starts``)
+    run standalone to avoid SM/L2 oversubscription. Strictly bounded by live free VRAM so 24 GB
+    GPUs fall back cleanly to 1-stream waves.
     """
     if len(tasks) <= 1 or max_streams <= 1:
         return [[t] for t in tasks]
@@ -1071,22 +1183,22 @@ def plan_multistream_waves(
     sat_thresh = 2 * max(1, int(max_grid))
     under_idx = [i for i, t in enumerate(tasks) if int(t["peak_tiles"]) < sat_thresh]
     has_two = any(t["kind"] == "two" for t in tasks)
-    has_one = any(t["kind"] == "one" for t in tasks)
-    if len(under_idx) < 2 and not (has_two and has_one):
+    has_under_one = any(t["kind"] == "one" and int(t["peak_tiles"]) < sat_thresh for t in tasks)
+    if len(under_idx) < 2 and not (has_two and has_under_one):
         return [[t] for t in tasks]
 
     # Greedy LPT wave packing: pair complementary two+one tasks and under-saturated by_code groups
     used = [False] * len(tasks)
     waves: list[list[dict]] = []
 
-    # 1. Pair saturated or large two-sided tasks with available one-sided tasks first (hides gate_up under down ramp)
-    if has_two and has_one:
+    # 1. Pair two-sided tasks with under-saturated one-sided tasks first (hides gate_up under down ramp)
+    if has_two and has_under_one:
         two_indices = sorted(
             [i for i, t in enumerate(tasks) if t["kind"] == "two"],
             key=lambda i: (-int(tasks[i]["peak_tiles"]), i),
         )
         one_indices = sorted(
-            [i for i, t in enumerate(tasks) if t["kind"] == "one"],
+            [i for i, t in enumerate(tasks) if t["kind"] == "one" and int(t["peak_tiles"]) < sat_thresh],
             key=lambda i: (-int(tasks[i]["peak_tiles"]), i),
         )
         for ti in two_indices:
@@ -1095,31 +1207,35 @@ def plan_multistream_waves(
             t_two = tasks[ti]
             wave = [t_two]
             cur_vram = int(t_two["est_vram"])
+            cur_one_tiles = 0
             picked_one = False
             for oi in one_indices:
-                if used[oi] or len(wave) >= max_streams:
+                if used[oi] or len(wave) >= max_streams or cur_one_tiles >= sat_thresh:
                     continue
                 t_one = tasks[oi]
                 if cur_vram + int(t_one["est_vram"]) <= vram_budget:
                     wave.append(t_one)
                     cur_vram += int(t_one["est_vram"])
+                    cur_one_tiles += int(t_one["peak_tiles"])
                     used[oi] = True
                     picked_one = True
             # If this two-sided task itself is under-saturated, also pack other under-saturated two-sided tasks
-            if int(t_two["peak_tiles"]) < sat_thresh:
+            cur_two_tiles = int(t_two["peak_tiles"])
+            if cur_two_tiles < sat_thresh:
                 for tj in two_indices:
-                    if tj == ti or used[tj] or len(wave) >= max_streams:
+                    if tj == ti or used[tj] or len(wave) >= max_streams or (cur_two_tiles + cur_one_tiles) >= sat_thresh:
                         continue
                     t_other = tasks[tj]
                     if int(t_other["peak_tiles"]) < sat_thresh and cur_vram + int(t_other["est_vram"]) <= vram_budget:
                         wave.append(t_other)
                         cur_vram += int(t_other["est_vram"])
+                        cur_two_tiles += int(t_other["peak_tiles"])
                         used[tj] = True
             if picked_one or len(wave) >= 2:
                 used[ti] = True
                 waves.append(wave)
 
-    # 2. Pack remaining under-saturated tasks into concurrent waves of 2..max_streams
+    # 2. Pack remaining under-saturated tasks into concurrent waves of 2..max_streams without oversubscribing
     rem_under = sorted(
         [i for i, t in enumerate(tasks) if not used[i] and int(t["peak_tiles"]) < sat_thresh],
         key=lambda i: (-int(tasks[i]["peak_tiles"]), i),
@@ -1130,14 +1246,16 @@ def plan_multistream_waves(
         t0 = tasks[idx]
         wave = [t0]
         cur_vram = int(t0["est_vram"])
+        cur_tiles = int(t0["peak_tiles"])
         used[idx] = True
         for idx2 in rem_under:
-            if used[idx2] or len(wave) >= max_streams:
+            if used[idx2] or len(wave) >= max_streams or cur_tiles >= sat_thresh:
                 continue
             t2 = tasks[idx2]
             if cur_vram + int(t2["est_vram"]) <= vram_budget:
                 wave.append(t2)
                 cur_vram += int(t2["est_vram"])
+                cur_tiles += int(t2["peak_tiles"])
                 used[idx2] = True
         waves.append(wave)
 
@@ -1154,6 +1272,73 @@ def _record_tensors_on_stream(tensors, stream: torch.cuda.Stream) -> None:
             t.record_stream(stream)
 
 
+def _wave_quantizers(wave: list[dict]) -> list:
+    qs: list = []
+    for task in wave:
+        part = task.get("part")
+        if part is not None:
+            for it in part:
+                q = getattr(it, "q", None)
+                if q is not None:
+                    qs.append(q)
+        batch = task.get("batch")
+        if batch is not None:
+            for u in batch:
+                if u:
+                    q = getattr(u[0], "q", None)
+                    if q is not None:
+                        qs.append(q)
+    return qs
+
+
+def run_pingpong_pair(
+    dev: torch.device,
+    fn0: Callable[[], Any],
+    fn1: Callable[[], Any],
+    in_tensors0,
+    in_tensors1,
+    *,
+    quantizers=(),
+) -> tuple[Any, Any]:
+    """Execute two independent halves concurrently on 2 persistent side CUDA streams via a persistent worker pool."""
+    if not _ensure_cuda_linalg_initialized(dev):
+        return fn0(), fn1()
+    _ensure_quantizer_kernels_initialized(dev, quantizers)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    main = torch.cuda.current_stream(dev)
+    streams = get_by_code_streams(dev, 2)
+    for st in streams:
+        st.wait_stream(main)
+    _record_tensors_on_stream(in_tensors0, streams[0])
+    _record_tensors_on_stream(in_tensors1, streams[1])
+
+    def _run(fn: Callable[[], Any], st: torch.cuda.Stream):
+        prev = bool(getattr(_MS_TLS, "active", False))
+        _MS_TLS.active = True
+        try:
+            with defer_packing_flush(), torch.cuda.device(dev), torch.cuda.stream(st):
+                return fn()
+        finally:
+            _MS_TLS.active = prev
+
+    pool = _get_worker_pool(dev_idx, pingpong=True)
+    futs = [pool.submit(_run, fn0, streams[0]), pool.submit(_run, fn1, streams[1])]
+    outs: list[Any] = [None, None]
+    first_exc: BaseException | None = None
+    for i, fut in enumerate(futs):
+        try:
+            outs[i] = fut.result()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    for st in streams:
+        main.wait_stream(st)
+    if first_exc is not None:
+        raise first_exc
+    flush_packing_if_full()
+    return outs[0], outs[1]
+
+
 def run_multistream_wave(
     wave: list[dict],
     dev: torch.device,
@@ -1164,8 +1349,9 @@ def run_multistream_wave(
     """Execute ``len(wave) >= 2`` independent tasks concurrently on persistent side CUDA streams.
 
     Synchronizes ``side.wait_stream(main)`` before launch and ``main.wait_stream(side)`` after
-    thread join, records input/output tensor stream ownership for the CUDA caching allocator, and
-    propagates any worker exception loudly.
+    worker completion, reuses a per-device worker pool to avoid OS thread / cuBLAS handle churn,
+    records input/output tensor stream ownership for the CUDA caching allocator, and propagates
+    any worker exception loudly.
     """
     if len(wave) == 1:
         return run_task_fn(wave[0])
@@ -1184,6 +1370,9 @@ def run_multistream_wave(
         for task in wave:
             merged_seq.update(run_task_fn(task))
         return merged_seq
+    _ensure_quantizer_kernels_initialized(dev, _wave_quantizers(wave))
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     main = torch.cuda.current_stream(dev)
     streams = get_by_code_streams(dev, len(wave))
     for st in streams:
@@ -1191,31 +1380,31 @@ def run_multistream_wave(
     for task, st in zip(wave, streams):
         _record_tensors_on_stream(extract_input_tensors_fn(task), st)
 
-    results: list[dict | None] = [None] * len(wave)
-    errs: list[BaseException] = []
-    err_lock = threading.Lock()
-
-    def _worker(slot: int, task: dict, st: torch.cuda.Stream) -> None:
+    def _worker(task: dict, st: torch.cuda.Stream) -> dict:
+        prev = bool(getattr(_MS_TLS, "active", False))
+        _MS_TLS.active = True
         try:
-            with torch.cuda.device(dev), torch.cuda.stream(st):
-                results[slot] = run_task_fn(task)
-        except BaseException as exc:
-            with err_lock:
-                errs.append(exc)
+            with defer_packing_flush(), torch.cuda.device(dev), torch.cuda.stream(st):
+                return run_task_fn(task)
+        finally:
+            _MS_TLS.active = prev
 
-    threads = [
-        threading.Thread(target=_worker, args=(i, task, st), name=f"fitq-ms-{i}")
-        for i, (task, st) in enumerate(zip(wave, streams))
-    ]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
+    pool = _get_worker_pool(dev_idx, pingpong=False)
+    futs = [pool.submit(_worker, task, st) for task, st in zip(wave, streams)]
+    results: list[dict | None] = [None] * len(wave)
+    first_exc: BaseException | None = None
+    for i, fut in enumerate(futs):
+        try:
+            results[i] = fut.result()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
 
     for st in streams:
         main.wait_stream(st)
-    if errs:
-        raise errs[0]
+    if first_exc is not None:
+        raise first_exc
+    flush_packing_if_full()
 
     merged: dict = {}
     for res_d in results:

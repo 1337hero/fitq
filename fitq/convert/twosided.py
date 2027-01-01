@@ -1474,6 +1474,7 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                     Qs = ldlq_multi(
                         jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace,
                         precomputed_by_id=(pre_map_ms or None),
+                        _in_multistream=in_ms,
                     )
                 dt = time.time() - t0
                 ntot = sum(j[0].numel() for j in jobs)
@@ -1509,6 +1510,8 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                 for u in task["batch"]:
                     for it in u:
                         ts.extend([it.W, it.H])
+                        if it.precomputed_ldlq is not None:
+                            ts.extend(t for t in it.precomputed_ldlq if isinstance(t, torch.Tensor))
             return ts
 
         def _ms_outputs(res_d: dict[str, Result]) -> list[torch.Tensor]:

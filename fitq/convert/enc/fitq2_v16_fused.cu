@@ -3049,6 +3049,16 @@ void clear_workspace() {
     g_v16_ws.clear();
 }
 
+void init_device(int dev) {
+    TORCH_CHECK(dev >= 0 && dev < c10::cuda::device_count(), "fitq2_v16_fused.init_device: invalid device ", dev);
+    c10::cuda::CUDAGuard device_guard(dev);
+    (void)get_sm_count_and_init(dev);
+    (void)get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<2048, false, 256, 4>), 256, LayV16<2048, false, 256>::total, 4);
+    (void)get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 256, 3>),   256, LayV16<512, true, 256>::total,   3);
+    (void)get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<2048, false, 512, 2>), 512, LayV16<2048, false, 512>::total, 2);
+    (void)get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 512, 2>),   512, LayV16<512, true, 512>::total,   2);
+}
+
 __global__ void fitq2_v16_ldlq_decode_unscale_diff_kern(
     const int64_t* __restrict__ states,
     const float* __restrict__ X_raw,
@@ -3381,6 +3391,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
           py::arg("status_acc") = c10::nullopt);
     m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
+    m.def("init_device", &init_device, "Pre-initialize CUDA kernel attributes and occupancy cache on device");
 #ifdef V16_PROF_PHASES
     m.def("get_and_reset_prof", &get_and_reset_prof, "Read and zero internal phase cycle counters");
 #endif

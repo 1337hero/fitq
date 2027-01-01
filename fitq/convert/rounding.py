@@ -776,6 +776,7 @@ def ldlq_multi(
     *,
     inplace: bool | Sequence[bool] = False,
     precomputed_by_id: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] | None = None,
+    _in_multistream: bool = False,
 ) -> list[torch.Tensor]:
     """Block LDLQ of several matrices in lockstep: column block s of every matrix that has one is quantised
     in one `quantize_many(qs, blocks, cols)` call (one encoder call over all their tiles; each tile is its own
@@ -798,7 +799,9 @@ def ldlq_multi(
         pre_by_key = _batch_precompute_ldlq_multi(jobs, damp)
 
     if can_batch_onesided_jobs(jobs, quantize_many, lazy):
-        batched_res = ldlq_multi_batched(jobs, quantize_many, pre_by_key, damp, lazy, inplace_flags)
+        batched_res = ldlq_multi_batched(
+            jobs, quantize_many, pre_by_key, damp, lazy, inplace_flags, _in_pingpong=_in_multistream,
+        )
         if batched_res is not None:
             return batched_res
 

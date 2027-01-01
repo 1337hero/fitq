@@ -32,10 +32,33 @@ PHASES = ("statistics", "capture", "rounding", "packing", "writing", "other")
 _PACK = [0.0]   # seconds inside code encoders in this process, resolved (packing_seconds)
 _PENDING: list = []   # (start, end) CUDA events of card encoder calls not yet resolved
 _PLOCK = threading.Lock()
+_DEFER_TLS = threading.local()
+_PENDING_FLUSH_THRESHOLD = 4096
 
 
 def utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextmanager
+def defer_packing_flush():
+    """Defer automatic ``packing_seconds()`` flushes on the current thread (e.g. multi-stream workers)."""
+    depth = int(getattr(_DEFER_TLS, "depth", 0))
+    _DEFER_TLS.depth = depth + 1
+    try:
+        yield
+    finally:
+        _DEFER_TLS.depth = depth
+
+
+def flush_packing_if_full() -> bool:
+    """Resolve pending CUDA packing events on the caller's thread when the buffer reached its threshold."""
+    with _PLOCK:
+        full = len(_PENDING) >= _PENDING_FLUSH_THRESHOLD
+    if full:
+        packing_seconds()
+        return True
+    return False
 
 
 @contextmanager
@@ -58,10 +81,11 @@ def packing_timer(device):
         yield
     finally:
         e.record()
+        deferred = int(getattr(_DEFER_TLS, "depth", 0)) > 0
         with _PLOCK:
             _PENDING.append((s, e))
-            full = len(_PENDING) >= 4096
-        if full:   # bounded: resolve now (the oldest calls are long done)
+            full = (not deferred) and len(_PENDING) >= _PENDING_FLUSH_THRESHOLD
+        if full:   # bounded: resolve now on the main thread (never cross-stream sync from a worker)
             packing_seconds()
 
 
