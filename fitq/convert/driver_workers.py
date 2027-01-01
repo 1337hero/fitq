@@ -448,6 +448,8 @@ class CaptureShardCoordinator:
                           plan: dict | None = None) -> bool:
         if not d.is_dir() or (plan is not None and capshard.read_plan(d) != plan):
             return False
+        if plan is not None and plan.get("format") == capshard.FORMAT and capshard.read_accum_state(d) != capshard.AccumState.ACTIVE:
+            return False
         open_ = [j for j in range(k) if is_claimable(d / f"s{j:03d}.claim", done_fn(d, j))]
         if not open_:
             return False
@@ -457,6 +459,8 @@ class CaptureShardCoordinator:
         with lk:
             for j in open_:
                 if not d.is_dir() or (plan is not None and capshard.read_plan(d) != plan):
+                    return False
+                if plan is not None and plan.get("format") == capshard.FORMAT and capshard.read_accum_state(d) != capshard.AccumState.ACTIVE:
                     return False
                 if (claim_file(d / f"s{j:03d}.claim") and not done_fn(d, j).exists()
                         and (plan is None or capshard.read_plan(d) == plan)):
@@ -502,6 +506,35 @@ class CaptureShardCoordinator:
         stream_order = ("base", "long", "pool") if "long" in plan else ("base", "pool")
         slice_ids = [self.streams[nm].ids[plan[nm][j][0]:plan[nm][j][1]]
                      for nm in stream_order if nm in self.streams and plan[nm][j][0] < plan[nm][j][1]]
+        def _release_slice_resources() -> None:
+            if recd is not None:
+                if hasattr(recd.calls, "flush"):
+                    recd.calls.flush(raise_on_error=False)
+                if getattr(recd, "_online", None) is not None:
+                    recd._online.release_gpu()
+                    recd._online = None
+                recd._on_stop_at_cb = None
+            if sp is not None:
+                from fitq.convert.expert_tap_fast import cleanup_etap_shm_loc
+
+                cleanup_etap_shm_loc(sp)
+                shutil.rmtree(sp, ignore_errors=True)
+
+        def _handle_corrupt(exc: Exception) -> bool:
+            """Flag corrupt (if `d` still holds `plan`) before releasing GPU accumulators and spill.
+
+            Returns True if the caller (lead) should re-raise; False if the slice should be dropped cleanly.
+            """
+            same_plan = capshard.read_plan(d) == plan
+            if same_plan:
+                capshard.mark_accum_corrupt(d, str(exc))
+            _release_slice_resources()
+            if same_plan:
+                self.log(f"{who}: L{l:03d} capture slice {j}: shared accumulator corrupted ({exc}); flagging reset")
+                return who == "lead"
+            self.log(f"{who}: L{l:03d} capture slice {j}: plan changed during capture ({exc}); dropped")
+            return False
+
         try:
             base_counts_j: torch.Tensor | None = None
             xslice_cache: dict = {}
@@ -748,6 +781,10 @@ class CaptureShardCoordinator:
                             recd.counts - base_counts_j,
                             early_stopped=pool_early_stopped,
                         )
+        except capshard.AccumCorruptError as e:
+            if _handle_corrupt(e):
+                raise
+            return
         finally:
             if "t" in utap:
                 utap["t"].remove()
@@ -762,8 +799,7 @@ class CaptureShardCoordinator:
         if sp is not None:
             recd.calls.flush()
         if capshard.read_plan(d) != plan:
-            if sp is not None:
-                shutil.rmtree(sp, ignore_errors=True)
+            _release_slice_resources()
             self.log(f"{who}: L{l:03d} capture slice {j}: the plan changed meanwhile, dropped")
             return
         reduced = False
@@ -771,14 +807,11 @@ class CaptureShardCoordinator:
             try:
                 reduced = capshard.reduce_slice_stats(d, plan, j, hooks, utap.get("t")) is not None
             except capshard.AccumCorruptError as e:
-                capshard.mark_accum_corrupt(d, str(e))
-                self.log(f"{who}: L{l:03d} capture slice {j}: shared accumulator corrupted by crashed worker ({e}); flagging reset")
-                if who == "lead":
+                if _handle_corrupt(e):
                     raise
                 return
         if capshard.read_plan(d) != plan:
-            if sp is not None:
-                shutil.rmtree(sp, ignore_errors=True)
+            _release_slice_resources()
             self.log(f"{who}: L{l:03d} capture slice {j}: the plan epoch changed during reduction, dropped")
             return
         try:
@@ -789,10 +822,13 @@ class CaptureShardCoordinator:
             if sidecar_receipts:
                 part_obj["sidecar_receipts"] = sidecar_receipts
             capshard.save_partial(d, j, part_obj)
+        except capshard.AccumCorruptError as e:
+            if _handle_corrupt(e):
+                raise
+            return
         except FileNotFoundError:
             if capshard.read_plan(d) != plan:
-                if sp is not None:
-                    shutil.rmtree(sp, ignore_errors=True)
+                _release_slice_resources()
                 self.log(f"{who}: L{l:03d} capture slice {j}: the plan directory was removed during save, dropped")
                 return
             raise
@@ -819,11 +855,8 @@ class CaptureShardCoordinator:
         t0, ai_cur = time.time(), (int(app) if app is not None else l)
         if attempt == 0:
             for p in self.shard_root.glob("L[0-9]*") if self.shard_root.exists() else ():
-                try:
-                    p_ord = int(p.name.split(".a", 1)[1].split(".", 1)[0]) if ".a" in p.name else int(p.name[1:].split(".", 1)[0])
-                except ValueError:
-                    continue
-                if p_ord < ai_cur:
+                p_ord = capshard._dir_ordinal(p.name)
+                if p_ord is not None and p_ord != ai_cur:
                     capshard.cleanup_accum(p)
                     shutil.rmtree(p, ignore_errors=True)
         stop_at = (self.resolve_cover_stop_at(self.a.moe_cover_n, self.a.coverage, ex.gate_up_proj.shape[2])
@@ -969,11 +1002,10 @@ class CaptureShardCoordinator:
                         p["H"] = None
                     hres = hsum.result(dev_m)
                     del hsum
-                    capshard.cleanup_accum(d)
+                    capshard.cleanup_accum(d, include_etap=False)
             else:
                 hres = None
-                capshard.cleanup_accum(d)
-            self._active_accum_dirs.discard(d)
+                capshard.cleanup_accum(d, include_etap=False)
             if hres is not None and "up" in hres:
                 self.upstream_report(l, hres["up"], hres)
             if ex_num_experts is not None:
@@ -981,6 +1013,13 @@ class CaptureShardCoordinator:
                     recd = capshard.merge_routing(parts, int(ex_num_experts), stop_at)
                     calls = capshard.merge_calls(parts, recd.keep, self.capd, stop_at=stop_at)
                     recd.calls = calls if calls is not None else []
+                    keep_dirs: set[Path] = set()
+                    if getattr(recd.calls, "bin_path", None) is not None:
+                        keep_dirs.add(Path(recd.calls.bin_path).parent)
+                    if getattr(recd.calls, "shm_dir", None) is not None:
+                        keep_dirs.add(Path(recd.calls.shm_dir))
+                    capshard.cleanup_accum(d, keep_dirs=keep_dirs)
+                self._active_accum_dirs.discard(d)
                 freed = capshard.drop_unkept(parts, recd.keep, self.capd)
                 if self.a.record_to and l in self.todo:
                     self.prune_spill(l, {p["calls"]["dir"] for p in parts if p["calls"] is not None and "dir" in p["calls"]})
@@ -993,6 +1032,9 @@ class CaptureShardCoordinator:
                 self.log(f"  layer {l}: pool calls taken {sum(recd.keep)} (serial rule) of {rec_pool} recorded by the slices "
                          f"of {sum(p['pool_calls'] for p in parts)}"
                          + (f"; {freed / 1e9:.2f} GB of surplus shards deleted" if freed else ""))
+            else:
+                capshard.cleanup_accum(d)
+                self._active_accum_dirs.discard(d)
             by: dict[str, list[str]] = {}
             per_pid_sec: dict[int, float] = {}
             for p in parts:
@@ -1090,6 +1132,8 @@ class CaptureShardCoordinator:
             if plan is None or plan.get("sig") != self.sig:
                 continue
             fmt = plan.get("format")
+            if fmt == capshard.FORMAT and capshard.read_accum_state(d) != capshard.AccumState.ACTIVE:
+                continue
             done_fn = (capshard.comp_done_path if fmt == capshard.COMP_FORMAT
                        else capshard.part_path if fmt == capshard.FORMAT else None)
             if done_fn is None:
@@ -1118,6 +1162,8 @@ class CaptureShardCoordinator:
                         self.comp_advance_slice(l, box["layer"], plan, j, who)
                 got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c, plan=plan)
             elif fmt == capshard.FORMAT:
+                if capshard.read_accum_state(d) != capshard.AccumState.ACTIVE:
+                    continue
                 def run_s(j):
                     with self.arch.offload_phase_scope("capture"):
                         lyr = get_worker_layer(l) if self.a.worker else self.arch.build_layer(l)
